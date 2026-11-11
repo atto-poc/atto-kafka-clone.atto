@@ -27,6 +27,14 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+diagnose() {
+  code=$?
+  echo "M2_DIAGNOSTIC_EXIT=$code MODE=$mode" >&2
+  tail -n 100 "$tmp/server.err" >&2 || true
+  tail -n 30 "$tmp/server.out" >&2 || true
+  exit "$code"
+}
+trap diagnose ERR
 mvn -q -f "$root/tests/official-client/pom.xml" \
   -DincludeScope=test dependency:build-classpath -Dmdep.outputFile="$tmp/deps.txt"
 deps="$(cat "$tmp/deps.txt")"

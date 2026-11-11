@@ -75,6 +75,18 @@ if ! diff -u "$root/guest/kafka_partition_stdio.expected" "$dir/guest.out"; then
   exit 1
 fi
 echo "ATTO_KAFKA_REAL_GUEST_IPC=EXECUTED_PASS"
+# Durable mode MUST be accepted by the compiled guest, not inferred from Java
+# transport/test-double tests. Exact bytes and ack order are authoritative.
+if ! java -cp "$dir:$cp" AttoKafkaGuestMain "$guest" \
+    < "$root/guest/kafka_partition_durable.input" > "$dir/durable-guest.out"; then
+  echo "ATTO_KAFKA_DURABLE_GUEST_PREFLIGHT=FAILED_NO_LISTENER" >&2
+  exit 1
+fi
+if ! diff -u "$root/guest/kafka_partition_durable.expected" "$dir/durable-guest.out"; then
+  echo "ATTO_KAFKA_DURABLE_TRANSCRIPT=FAILED_NO_LISTENER" >&2
+  exit 1
+fi
+echo "ATTO_KAFKA_DURABLE_GUEST_PREFLIGHT=EXECUTED_PASS"
 if [[ -n "$durable_dir" ]]; then
   exec java -cp "$dir" KafkaAttoTcpBridge "$port" --durable-dir "$durable_dir" -- \
     java -cp "$dir:$cp" AttoKafkaGuestMain "$guest"

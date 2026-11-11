@@ -76,6 +76,8 @@ public final class KafkaOfficialClientRestartTest {
                     r.headers().add("binary", header(i));
                     long actual = p.send(r).get(20, TimeUnit.SECONDS).offset();
                     if (actual != i) throw new AssertionError("ACK offset " + actual + " expected " + i);
+                    if ((i - start + 1) % 16 == 0)
+                        System.out.println("OFFICIAL_KAFKA_DURABLE_ACK_PROGRESS=" + (i - start + 1));
                 }
             }
             System.out.println("OFFICIAL_KAFKA_RESTART_WRITE=PASS start=" + start + " count=" + count);
