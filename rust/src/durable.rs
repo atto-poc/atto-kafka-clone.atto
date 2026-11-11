@@ -4,8 +4,8 @@ use crate::{crc32c, inspect_magic2};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-const HEADER: usize = 28;
-const MAGIC: &[u8; 4] = b"ATK2";
+const HEADER: usize = 32;
+const MAGIC: &[u8; 4] = b"ATK3";
 fn bad(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, m) }
 fn fence(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, m) }
 fn fsync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
@@ -16,8 +16,8 @@ fn checked_file(path: &Path) -> io::Result<()> {
 }
 fn name(base: u64, extension: &str) -> String { format!("{base:020}.{extension}") }
 fn checksum(header: &[u8; HEADER], batch: &[u8]) -> u32 {
-    let mut bytes = Vec::with_capacity(24 + batch.len());
-    bytes.extend_from_slice(&header[..24]);
+    let mut bytes = Vec::with_capacity(28 + batch.len());
+    bytes.extend_from_slice(&header[..28]);
     bytes.extend_from_slice(batch);
     crc32c(&bytes)
 }
@@ -26,7 +26,9 @@ fn validate(header: &[u8; HEADER], batch: &[u8], offset: u64, epoch: u64) -> io:
     let disk_offset = u64::from_be_bytes(header[4..12].try_into().unwrap());
     let disk_epoch = u64::from_be_bytes(header[12..20].try_into().unwrap());
     let n = u32::from_be_bytes(header[20..24].try_into().unwrap()) as usize;
-    let crc = u32::from_be_bytes(header[24..28].try_into().unwrap());
+    let header_crc = u32::from_be_bytes(header[24..28].try_into().unwrap());
+    let crc = u32::from_be_bytes(header[28..32].try_into().unwrap());
+    if header_crc != crc32c(&header[..24]) { return Err(bad("header CRC32C")); }
     if disk_offset != offset || disk_epoch < epoch { return Err(bad("offset or epoch fencing")); }
     if n != batch.len() || checksum(header, batch) != crc { return Err(bad("log CRC32C")); }
     let record = inspect_magic2(batch).map_err(bad)?;
@@ -136,6 +138,8 @@ impl Log {
             let mut head = [0u8; HEADER];
             file.read_exact(&mut head)?;
             if &head[..4] != MAGIC { return Err(bad("corrupt log header")); }
+            let header_crc = u32::from_be_bytes(head[24..28].try_into().unwrap());
+            if header_crc != crc32c(&head[..24]) { return Err(bad("corrupt header CRC32C")); }
             let len = u32::from_be_bytes(head[20..24].try_into().unwrap()) as usize;
             if len < 61 || len > self.config.max_batch_bytes { return Err(bad("corrupt length")); }
             let end = cursor.checked_add(HEADER as u64 + len as u64)
@@ -184,8 +188,10 @@ impl Log {
         head[4..12].copy_from_slice(&offset.to_be_bytes());
         head[12..20].copy_from_slice(&epoch.to_be_bytes());
         head[20..24].copy_from_slice(&(batch.len() as u32).to_be_bytes());
+        let header_crc = crc32c(&head[..24]);
+        head[24..28].copy_from_slice(&header_crc.to_be_bytes());
         let crc = checksum(&head, batch);
-        head[24..28].copy_from_slice(&crc.to_be_bytes());
+        head[28..32].copy_from_slice(&crc.to_be_bytes());
         validate(&head, batch, offset, self.epoch)?;
         let size = HEADER as u64 + batch.len() as u64;
         if size > self.config.max_segment_bytes || self.bytes.checked_add(size)
@@ -239,6 +245,8 @@ impl Log {
             while pos < seg.bytes && result.len() < max_records {
                 let mut head = [0u8; HEADER];
                 file.read_exact(&mut head)?;
+                let header_crc = u32::from_be_bytes(head[24..28].try_into().unwrap());
+                if header_crc != crc32c(&head[..24]) { return Err(bad("fetch header CRC32C")); }
                 let n = u32::from_be_bytes(head[20..24].try_into().unwrap()) as usize;
                 if n < 61 || n > self.config.max_batch_bytes
                     || pos + HEADER as u64 + n as u64 > seg.bytes { return Err(bad("fetch frame length")); }
