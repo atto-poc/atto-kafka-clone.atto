@@ -3,22 +3,23 @@
 // Host may decode/rewrite wire record headers but MUST NOT own the log or offsets.
 // IPC: APPEND + hex batch => actor prints decimal base offset, driver prints APPENDED.
 // RESET => OK; NEXT => stored batch hex or END; STOP => exit.
+// Actor-owned append-only Array<string> avoids unsupported Map<int,string> keys.
 // One record per Kafka batch is enforced by the trusted transport until more
 // advanced variable-length offset allocation and native Bytes are supported.
 define actor KafkaPartitionActor as
-  let Map<int,string> batches;
+  let Array<string> batches;
   let int next_offset = 0;
   let int read_index = 0;
   let bool expecting_batch = false;
 
   on_start(): void {
-    self.batches = ~map<int,string>();
+    self.batches = new Array<string>();
     return;
   }
 
   receive(ActorMail<string> mail): void {
     if self.expecting_batch; do
-      self.batches.set(self.next_offset, mail.value);
+      self.batches.add(mail.value);
       // Print offset BEFORE sending APPENDED so the transport receives
       // the numeric actor-assigned offset followed by the driver ACK.
       stdio.println(self.next_offset);
@@ -41,13 +42,11 @@ define actor KafkaPartitionActor as
         self.send("END");
         return;
       fi
-      val Option<string> item = self.batches.get_optional(self.read_index);
-      if item.is_none(); do
-        self.send("ERR");
-        return;
-      fi
+      // The append-only array index is the actor-owned Kafka base offset.
+      // read_index is bounded by next_offset above; no host-owned map/index.
+      val string item = self.batches.get(self.read_index);
       self.read_index = self.read_index + 1;
-      self.send(item.unwrap());
+      self.send(item);
       return;
     fi
     if mail.value == "STOP"; do

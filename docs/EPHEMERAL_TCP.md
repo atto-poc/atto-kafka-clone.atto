@@ -15,6 +15,8 @@ Host sends one of:
 
 Host serializes whole commands; a single Atto actor is the authority.
 The native Atto runtime must execute it with actual typed mailbox operations.
+The actor stores opaque batch hex strings in an actor-owned append-only Array<string>;
+its array index is its Kafka offset. Unsupported Map<int,string> keys are never used.
 The actor prints its allocated integer offset before the driver ACK; exact
 output ordering must be proven in real guest tests.
 

@@ -42,3 +42,17 @@ Kafka record headers**, including NUL and non-UTF8 octets. Requests using
 `acks=all` are explicitly rejected by the experimental bridge until real
 Atto partition ISR/high-watermark replication exists. The live test uses
 `acks=1` and remains **ephemeral**, not durable.
+
+## Compiler source-domain audit (2026-11-11)
+
+At compiler PR #2883 head `37c193922fec7175b5790d5135441c7f3fa1637b`,
+`TypeChecker.closedScalarMapDomains` permits **only String or Symbol keys**;
+Kafka's earlier `Map<int,string>` actor would fail closed at compile time.
+The candidate actor now retains its log in its own `Array<string>`, using
+`.add()`, `.get(index)`, and an actor-maintained monotone offset.
+`NativeCollectionMemberRuntimeTest` in the compiler executes these array
+operations under a real Java/GraalVM guest; **that does not prove this Kafka
+actor source itself runs**. In particular, actor-owned array lifetime,
+mailbox ingress, `stdio.stdin.read_line`, and publisher ordering still
+require pinned compiler-backed tests. Never fall back to a host-side array
+or record store if the guest fails to compile.
