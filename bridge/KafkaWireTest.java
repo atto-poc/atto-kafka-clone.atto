@@ -272,6 +272,20 @@ public final class KafkaWireTest {
                 "ListOffsets timestamp/offset");
         offsetResponse.atEnd();
 
+        KafkaWire.Request m0 = KafkaWire.decodeRequest(request(18, 0, 31, new byte[0]));
+        byte[] advertised = KafkaAttoTcpBridge.versions(m0);
+        KafkaWire.Cursor ad = new KafkaWire.Cursor(Arrays.copyOfRange(advertised, 4, advertised.length));
+        ok(ad.i32() == 31 && ad.i16() == 0 && ad.i32() == 5,
+                "Atto bridge advertises only 5 version-pinned API keys");
+        int[] keys = {0, 1, 2, 3, 18};
+        int[] versions = {3, 4, 1, 0, 0};
+        for (int i = 0; i < keys.length; i++) {
+            int key = ad.i16(), min = ad.i16(), max = ad.i16();
+            ok(key == keys[i] && min == versions[i] && max >= min,
+                    "Atto bridge API range " + keys[i]);
+        }
+        ad.atEnd();
+
         Random random = new Random(77);
         for (int i = 0; i < 1500; i++) {
             byte[] junk = new byte[random.nextInt(150)];

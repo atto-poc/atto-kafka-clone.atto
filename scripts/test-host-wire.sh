@@ -12,6 +12,7 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaProtocolProbe.java" \
   "$root/bridge/KafkaWireTest.java" \
-  "$root/bridge/KafkaTcpProbeTest.java"
+  "$root/bridge/KafkaTcpProbeTest.java" \
+  "$root/bridge/KafkaAttoTcpBridge.java"
 java -ea -cp "$dir" KafkaWireTest
 java -ea -cp "$dir" KafkaTcpProbeTest

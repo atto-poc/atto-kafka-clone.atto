@@ -55,6 +55,7 @@ public final class KafkaAttoTcpBridge {
         private final BufferedWriter out;
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private long admittedBytes = 0;
 
         Guest(List<String> command) throws Exception {
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
@@ -129,6 +130,8 @@ public final class KafkaAttoTcpBridge {
             if (batch.length == 0 || batch.length > MAX_GUEST_BATCH)
                 throw new IOException("Atto batch exceeds bounded IPC cap");
             return execute(() -> {
+                if (admittedBytes > MAX_LOG_BYTES - batch.length)
+                    throw new IOException("Atto append quota exceeded");
                 write("APPEND");
                 write(HEX.formatHex(batch));
                 String offsetLine = line(); // printed by Atto actor, not by Java
@@ -139,6 +142,7 @@ public final class KafkaAttoTcpBridge {
                 try { offset = Long.parseLong(offsetLine); }
                 catch (NumberFormatException invalid) { throw new IOException("bad Atto offset", invalid); }
                 if (offset < 0) throw new IOException("negative actor offset");
+                admittedBytes += batch.length; // host quota meter only, NOT offset authority
                 return offset;
             }, IPC_TIMEOUT_MS);
         }
