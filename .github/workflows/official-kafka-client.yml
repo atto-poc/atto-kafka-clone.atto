@@ -1,0 +1,29 @@
+name: Real Apache Kafka Java client against host-only test double
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  client-protocol:
+    name: Official Kafka Java producer and consumer (HOST_ONLY TEST DOUBLE)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Identify source and fake guest boundary
+        run: |
+          set -euo pipefail
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "ATTO_GUEST=NOT_EXECUTED"
+          echo "HOST_ONLY_TEST_DOUBLE=YES"
+      - name: Execute official Java Kafka producer and manual-assignment consumer
+        run: bash scripts/test-official-kafka-clients-host.sh
