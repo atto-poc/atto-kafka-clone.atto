@@ -68,7 +68,7 @@ public final class KafkaRequests {
             int nParts = c.arrayCount(KafkaWire.MAX_PARTITIONS);
             for (int j = 0; j < nParts; j++) {
                 int partition = c.i32();
-                if (partition < 0 || !seen.add(topic + "\u0000" + partition))
+                if (partition < 0 || !seen.add(topic.length() + ":" + topic + ":" + partition))
                     throw new KafkaWire.Malformed("bad or duplicate partition");
                 byte[] records = c.nullableBytes(KafkaWire.MAX_FRAME);
                 if (records == null || records.length == 0)
@@ -107,7 +107,7 @@ public final class KafkaRequests {
                 int maxPartitionBytes = c.i32();
                 if (partition < 0 || offset < 0 || maxPartitionBytes < 1
                         || maxPartitionBytes > KafkaWire.MAX_FRAME
-                        || !seen.add(topic + "\u0000" + partition))
+                        || !seen.add(topic.length() + ":" + topic + ":" + partition))
                     throw new KafkaWire.Malformed("invalid fetch partition");
                 parts.add(new FetchedPartition(topic, partition, offset, maxPartitionBytes));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS) throw new KafkaWire.Malformed("too many partitions");

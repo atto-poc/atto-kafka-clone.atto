@@ -94,7 +94,7 @@ public final class KafkaWire {
         if (responseBody.length > MAX_FRAME - 12) throw new Malformed("response too large");
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         putI32(payload, request.correlationId());
-        if (request.flexible()) putUnsigned(payload, 0); // response header v1: no tags
+        if (request.flexible() && request.apiKey() != 18) putUnsigned(payload, 0); // ApiVersions response always uses v0
         payload.writeBytes(responseBody);
         byte[] bytes = payload.toByteArray();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
