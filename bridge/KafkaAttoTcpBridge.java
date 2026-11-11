@@ -92,9 +92,12 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("Atto actor guest failed startup");
                 if (durableDir != null) {
                     disk = PartitionDiskLog.open(durableDir);
-                    // Replay must complete BEFORE TCP bind. The Atto actor restores
-                    // its own record array and independently issues every offset.
+                    // Fail if actor cannot disable bypass of the fsync barrier.
+                    // Mode pin precedes any recovery or Produce.
                     execute(() -> {
+                        write("MODE_DURABLE");
+                        if (!"OK".equals(line()))
+                            throw new IOException("Atto actor rejected durability mode");
                         disk.replay((offset, batch) -> {
                             write("RECOVER");
                             write(HEX.formatHex(batch));

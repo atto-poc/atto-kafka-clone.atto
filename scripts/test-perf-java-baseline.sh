@@ -23,6 +23,7 @@ javac --release 21 -d "$tmp/classes" \
   "$root/bridge/KafkaRecords.java" \
   "$root/bridge/KafkaRequests.java" \
   "$root/bridge/KafkaResponses.java" \
+  "$root/bridge/KafkaProtocolProbe.java" \
   "$root/bridge/KafkaWireTest.java" \
   "$root/bridge/PartitionDiskLog.java" \
   "$root/bridge/KafkaAttoTcpBridge.java" \

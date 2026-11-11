@@ -17,6 +17,7 @@ define actor KafkaPartitionActor as
   let string staged = "";
   let bool staged_ready = false;
   let bool live_started = false;
+  let bool durable_mode = false;
 
   on_start(): void {
     self.batches = new Array<string>();
@@ -48,6 +49,15 @@ define actor KafkaPartitionActor as
       fi
       return;
     fi
+    if mail.value == "MODE_DURABLE"; do
+      if self.live_started || self.staged_ready || self.next_offset != 0; do
+        self.send("ERR");
+        return;
+      fi
+      self.durable_mode = true;
+      self.send("OK");
+      return;
+    fi
     if mail.value == "COMMIT"; do
       if !self.staged_ready; do
         self.send("ERR");
@@ -62,9 +72,26 @@ define actor KafkaPartitionActor as
       return;
     fi
     if mail.value == "APPEND" || mail.value == "PREPARE" || mail.value == "RECOVER"; do
-      if self.staged_ready || (mail.value == "RECOVER" && self.live_started); do
+      if self.staged_ready; do
         self.send("ERR");
         return;
+      fi
+      if self.durable_mode; do
+        if mail.value == "APPEND"; do
+          self.send("ERR");
+          return;
+        fi
+      else
+        if mail.value == "PREPARE" || mail.value == "RECOVER"; do
+          self.send("ERR");
+          return;
+        fi
+      fi
+      if mail.value == "RECOVER"; do
+        if self.live_started; do
+          self.send("ERR");
+          return;
+        fi
       fi
       self.append_mode = mail.value;
       self.expecting_batch = true;
@@ -121,7 +148,7 @@ pub async routine main(): void {
       fi
       worker.send("APPEND");
       worker.send(batch.unwrap());
-    elseif op == "RESET" || op == "NEXT" || op == "COMMIT"; do
+    elseif op == "RESET" || op == "NEXT" || op == "COMMIT" || op == "MODE_DURABLE"; do
       worker.send(op);
     else
       worker.send("STOP");

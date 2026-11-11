@@ -326,10 +326,12 @@ public final class KafkaBridgeHostTest {
         ArrayList<String> batches = new ArrayList<>();
         int cursor = 0;
         String staged = null;
+        boolean durableMode = false;
         out.println("READY");
         for (String op; (op = reader.readLine()) != null;) {
             switch (op) {
                 case "APPEND" -> {
+                    if (durableMode) { out.println("ERR"); continue; }
                     String raw = reader.readLine();
                     if (raw == null || raw.length() > 2 * 64 * 1024) return;
                     try { HEX.parseHex(raw); } catch (IllegalArgumentException bad) { return; }
@@ -340,6 +342,7 @@ public final class KafkaBridgeHostTest {
                     out.println("APPENDED");
                 }
                 case "PREPARE", "RECOVER" -> {
+                    if (!durableMode) { out.println("ERR"); continue; }
                     String raw = reader.readLine();
                     if (raw == null || raw.length() > 2 * 64 * 1024) return;
                     try { HEX.parseHex(raw); } catch (IllegalArgumentException bad) { return; }
@@ -354,6 +357,13 @@ public final class KafkaBridgeHostTest {
                         batches.add(raw);
                         out.println("RECOVERED");
                     }
+                }
+                case "MODE_DURABLE" -> {
+                    if (durableMode || !batches.isEmpty() || staged != null) {
+                        out.println("ERR"); continue;
+                    }
+                    durableMode = true;
+                    out.println("OK");
                 }
                 case "COMMIT" -> {
                     if (staged == null) { out.println("ERR"); continue; }

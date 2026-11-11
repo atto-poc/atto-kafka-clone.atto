@@ -35,5 +35,7 @@ jobs:
           echo "ATTO_GUEST=NOT_EXECUTED"
       - name: Run Java durability and protocol regressions
         run: bash scripts/test-host-wire.sh
+      - name: Official Kafka clients kill -9 / restart verification on Java TEST DOUBLE
+        run: bash scripts/test-durable-kill-restart.sh --java-double 19092 128
       - name: Measure official Kafka client throughput against Java TEST DOUBLE only
-        run: bash scripts/test-perf-java-baseline.sh 19092 128
+        run: bash scripts/test-perf-java-baseline.sh 19094 128

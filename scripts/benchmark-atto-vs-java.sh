@@ -40,6 +40,7 @@ javac --release 21 -d "$tmp/classes" \
   "$root/bridge/PartitionDiskLog.java" \
   "$root/bridge/KafkaAttoTcpBridge.java" \
   "$root/bridge/KafkaBridgeHostTest.java" \
+  "$root/bridge/KafkaProtocolProbe.java" \
   "$root/bridge/KafkaWireTest.java"
 javac --release 21 -cp "$tmp/classes:$deps" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientPerf.java"

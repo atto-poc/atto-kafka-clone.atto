@@ -9,7 +9,7 @@ The real `guest/kafka_partition_stdio.atto` actor remains the sole logical
 owner of offsets, append ordering, visible records and ack decisions.
 
 1. Kafka TCP codec validates exactly one uncompressed magic-2 record.
-2. Bridge sends `PREPARE` plus hex bytes; Atto actor holds a pending record
+2. Bridge pins `MODE_DURABLE` first, then sends `PREPARE` plus hex bytes; Atto actor holds a pending record
    and prints its reserved offset followed by `PREPARED`. No visible append yet.
 3. `PartitionDiskLog` verifies monotonicity, persists an ATK1 entry in a
    segment, calls `FileChannel.force(true)` (fsync) synchronously on the
@@ -113,3 +113,21 @@ scans the actor's entire log and is not production-efficient.
 like-for-like Java in-memory guest test stand-in behind the same bridge.
 Neither its results nor a Rust oracle benchmark can be labeled
 `ATTO_REAL_GUEST`. This benchmark does not compare to Apache Kafka server.
+
+## Forced-kill integration gate
+
+`bash scripts/test-durable-kill-restart.sh --java-double 19092 128`
+executes two independent Kafka broker processes with the **same** disk
+files, kills the first with SIGKILL, verifies 128 acknowledged binary
+records after restart, appends eight new records and re-verifies 136.
+The `--java-double` flag proves only the host adapter and fake mailbox.
+
+For compiler-backed Atto, pin the exact compiler checkout and run:
+
+```bash
+bash scripts/test-durable-kill-restart.sh "$COMPILER" 19092 128
+```
+
+A real-Atto pass must show the exact repository and compiler SHAs plus
+successful official Kafka client reads after SIGKILL; no prior host-only
+result can substitute for it.
