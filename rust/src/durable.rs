@@ -1,0 +1,257 @@
+//! HOST-ONLY crash-recovery oracle. It is NOT the Atto actor or a production storage adapter.
+//! The actor supplies offsets and epoch. Cross-process exclusive writer leases are NOT implemented.
+use crate::{crc32c, inspect_magic2};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+const HEADER: usize = 28;
+const MAGIC: &[u8; 4] = b"ATK2";
+fn bad(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, m) }
+fn fence(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, m) }
+fn fsync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
+fn checked_file(path: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    if m.file_type().is_symlink() || !m.is_file() { return Err(fence("unsafe file type")); }
+    Ok(())
+}
+fn name(base: u64, extension: &str) -> String { format!("{base:020}.{extension}") }
+fn checksum(header: &[u8; HEADER], batch: &[u8]) -> u32 {
+    let mut bytes = Vec::with_capacity(24 + batch.len());
+    bytes.extend_from_slice(&header[..24]);
+    bytes.extend_from_slice(batch);
+    crc32c(&bytes)
+}
+fn validate(header: &[u8; HEADER], batch: &[u8], offset: u64, epoch: u64) -> io::Result<u64> {
+    if &header[..4] != MAGIC { return Err(bad("bad log magic")); }
+    let disk_offset = u64::from_be_bytes(header[4..12].try_into().unwrap());
+    let disk_epoch = u64::from_be_bytes(header[12..20].try_into().unwrap());
+    let n = u32::from_be_bytes(header[20..24].try_into().unwrap()) as usize;
+    let crc = u32::from_be_bytes(header[24..28].try_into().unwrap());
+    if disk_offset != offset || disk_epoch < epoch { return Err(bad("offset or epoch fencing")); }
+    if n != batch.len() || checksum(header, batch) != crc { return Err(bad("log CRC32C")); }
+    let record = inspect_magic2(batch).map_err(bad)?;
+    if record.base_offset != offset as i64 || record.record_count != 1
+        || record.last_offset_delta != 0 { return Err(bad("Kafka record continuity")); }
+    Ok(disk_epoch)
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ack { Write, Fsync }
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub max_batch_bytes: usize,
+    pub max_segment_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_segments: usize,
+}
+impl Default for Config {
+    fn default() -> Self { Self { max_batch_bytes: 65536, max_segment_bytes: 1048576,
+        max_total_bytes: 67108864, max_segments: 128 } }
+}
+impl Config {
+    fn check(self) -> io::Result<()> {
+        if self.max_batch_bytes < 61 || self.max_batch_bytes > 8*1024*1024
+            || self.max_segment_bytes < (HEADER + self.max_batch_bytes) as u64
+            || self.max_total_bytes < self.max_segment_bytes
+            || self.max_segments == 0 || self.max_segments > 4096 {
+            return Err(bad("invalid storage quotas"));
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Receipt { pub offset: u64, pub epoch: u64, pub fsynced: bool }
+#[derive(Debug)]
+struct Segment { base: u64, end: u64, bytes: u64 }
+#[derive(Debug)]
+pub struct Log {
+    root: PathBuf, config: Config, segments: Vec<Segment>,
+    next: u64, epoch: u64, bytes: u64, poisoned: bool,
+}
+impl Log {
+    pub fn open(path: impl AsRef<Path>, config: Config) -> io::Result<Self> {
+        config.check()?;
+        let root = path.as_ref().to_path_buf();
+        if !root.exists() {
+            fs::create_dir(&root)?;
+            fsync_dir(root.parent().ok_or_else(|| bad("no directory parent"))?)?;
+        }
+        let meta = fs::symlink_metadata(&root)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() { return Err(fence("unsafe log directory")); }
+        let mut bases = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            checked_file(&entry.path())?;
+            let filename = entry.file_name();
+            let s = filename.to_str().ok_or_else(|| bad("non-UTF8 name"))?;
+            let stem = s.strip_suffix(".log").or_else(|| s.strip_suffix(".index"))
+                .or_else(|| s.strip_suffix(".index.tmp")).ok_or_else(|| bad("unexpected log file"))?;
+            if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("noncanonical segment name"));
+            }
+            let base: u64 = stem.parse().map_err(|_| bad("offset overflow"))?;
+            if s.ends_with(".index.tmp") { fs::remove_file(entry.path())?; }
+            else if s.ends_with(".log") { bases.push(base); }
+        }
+        bases.sort_unstable();
+        if bases.len() > config.max_segments { return Err(bad("too many segments")); }
+        if bases.first().is_some_and(|v| *v != 0) { return Err(bad("partition begins at wrong offset")); }
+        let mut log = Self { root, config, segments: Vec::new(),
+            next: 0, epoch: 0, bytes: 0, poisoned: false };
+        for (i, &base) in bases.iter().enumerate() {
+            if base != log.next { return Err(bad("segment offset gap or overlap")); }
+            log.recover_segment(base, i + 1 == bases.len())?;
+        }
+        Ok(log)
+    }
+    fn path(&self, base: u64, ext: &str) -> PathBuf { self.root.join(name(base, ext)) }
+    fn rebuild_index(&self, base: u64, index: &[u8]) -> io::Result<()> {
+        let dst = self.path(base, "index");
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() =>
+                return Err(fence("unsafe index")),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let tmp = self.path(base, "index.tmp");
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(index)?;
+        file.sync_all()?;
+        fs::rename(tmp, dst)?;
+        fsync_dir(&self.root)
+    }
+    fn recover_segment(&mut self, base: u64, last: bool) -> io::Result<()> {
+        let path = self.path(base, "log");
+        checked_file(&path)?;
+        let mut file = OpenOptions::new().read(true).write(last).open(&path)?;
+        let mut size = file.metadata()?.len();
+        if size > self.config.max_segment_bytes { return Err(bad("segment quota")); }
+        let mut cursor = 0u64;
+        let mut index = Vec::new();
+        while cursor < size {
+            if size - cursor < HEADER as u64 {
+                if !last { return Err(bad("torn non-final header")); }
+                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+            }
+            file.seek(SeekFrom::Start(cursor))?;
+            let mut head = [0u8; HEADER];
+            file.read_exact(&mut head)?;
+            if &head[..4] != MAGIC { return Err(bad("corrupt log header")); }
+            let len = u32::from_be_bytes(head[20..24].try_into().unwrap()) as usize;
+            if len < 61 || len > self.config.max_batch_bytes { return Err(bad("corrupt length")); }
+            let end = cursor.checked_add(HEADER as u64 + len as u64)
+                .ok_or_else(|| bad("length overflow"))?;
+            if end > size {
+                if !last { return Err(bad("torn non-final payload")); }
+                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+            }
+            let mut bytes = vec![0u8; len];
+            file.read_exact(&mut bytes)?;
+            self.epoch = validate(&head, &bytes, self.next, self.epoch)?;
+            index.extend_from_slice(&self.next.to_be_bytes());
+            index.extend_from_slice(&cursor.to_be_bytes());
+            self.next = self.next.checked_add(1).ok_or_else(|| bad("offset overflow"))?;
+            cursor = end;
+        }
+        self.bytes = self.bytes.checked_add(size).ok_or_else(|| bad("total byte overflow"))?;
+        if self.bytes > self.config.max_total_bytes { return Err(bad("total byte quota")); }
+        self.rebuild_index(base, &index)?;
+        if !last && size == 0 { return Err(bad("empty non-final segment")); }
+        self.segments.push(Segment { base, end: self.next, bytes: size });
+        Ok(())
+    }
+    fn rotate(&mut self) -> io::Result<()> {
+        if self.segments.len() >= self.config.max_segments { return Err(bad("segment-count quota")); }
+        let base = self.next;
+        let f = OpenOptions::new().create_new(true).write(true).open(self.path(base, "log"))?;
+        f.sync_all()?;
+        let idx = OpenOptions::new().create_new(true).write(true).open(self.path(base, "index"))?;
+        idx.sync_all()?;
+        fsync_dir(&self.root)?;
+        self.segments.push(Segment { base, end: base, bytes: 0 });
+        Ok(())
+    }
+    pub fn next_offset(&self) -> u64 { self.next }
+    pub fn segment_count(&self) -> usize { self.segments.len() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn append(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack) -> io::Result<Receipt> {
+        if self.poisoned { return Err(fence("poisoned; restart and recover")); }
+        if offset != self.next || offset > i64::MAX as u64 || epoch < self.epoch {
+            return Err(bad("stale, duplicate or gapped actor offset/epoch"));
+        }
+        if batch.len() < 61 || batch.len() > self.config.max_batch_bytes { return Err(bad("batch quota")); }
+        let mut head = [0u8; HEADER];
+        head[..4].copy_from_slice(MAGIC);
+        head[4..12].copy_from_slice(&offset.to_be_bytes());
+        head[12..20].copy_from_slice(&epoch.to_be_bytes());
+        head[20..24].copy_from_slice(&(batch.len() as u32).to_be_bytes());
+        head[24..28].copy_from_slice(&checksum(&head, batch).to_be_bytes());
+        validate(&head, batch, offset, self.epoch)?;
+        let size = HEADER as u64 + batch.len() as u64;
+        if size > self.config.max_segment_bytes || self.bytes.checked_add(size)
+            .is_none_or(|n| n > self.config.max_total_bytes) { return Err(bad("disk quota")); }
+        let operation = (|| -> io::Result<()> {
+            if self.segments.last().is_none_or(|s| s.bytes + size > self.config.max_segment_bytes) {
+                self.rotate()?;
+            }
+            let seg = self.segments.last().ok_or_else(|| bad("missing segment"))?;
+            let path = self.path(seg.base, "log");
+            let idxpath = self.path(seg.base, "index");
+            checked_file(&path)?;
+            checked_file(&idxpath)?;
+            let mut file = OpenOptions::new().append(true).open(path)?;
+            if file.metadata()?.len() != seg.bytes { return Err(fence("concurrent file modification")); }
+            file.write_all(&head)?;
+            file.write_all(batch)?;
+            if ack == Ack::Fsync { file.sync_data()?; }
+            let mut index = OpenOptions::new().append(true).open(idxpath)?;
+            if index.metadata()?.len() != (seg.end - seg.base) * 16 {
+                return Err(fence("concurrent index modification"));
+            }
+            index.write_all(&offset.to_be_bytes())?;
+            index.write_all(&seg.bytes.to_be_bytes())?;
+            if ack == Ack::Fsync { index.sync_data()?; }
+            Ok(())
+        })();
+        if let Err(err) = operation { self.poisoned = true; return Err(err); }
+        let seg = self.segments.last_mut().ok_or_else(|| bad("missing segment"))?;
+        seg.bytes += size; seg.end += 1;
+        self.bytes += size; self.next += 1; self.epoch = epoch;
+        Ok(Receipt { offset, epoch, fsynced: ack == Ack::Fsync })
+    }
+    pub fn read_from(&self, offset: u64, max_records: usize, max_bytes: usize)
+        -> io::Result<Vec<Vec<u8>>> {
+        if self.poisoned { return Err(fence("poisoned")); }
+        if max_records > 4096 || max_bytes as u64 > self.config.max_total_bytes || offset > self.next {
+            return Err(bad("fetch quota/offset"));
+        }
+        let mut result = Vec::new();
+        let mut used = 0usize;
+        for seg in &self.segments {
+            if seg.end <= offset || result.len() == max_records { continue; }
+            let path = self.path(seg.base, "log");
+            checked_file(&path)?;
+            let mut file = File::open(path)?;
+            if file.metadata()?.len() != seg.bytes { return Err(bad("segment changed during read")); }
+            let mut pos = 0;
+            let mut expected = seg.base;
+            let mut epoch = 0;
+            while pos < seg.bytes && result.len() < max_records {
+                let mut head = [0u8; HEADER];
+                file.read_exact(&mut head)?;
+                let n = u32::from_be_bytes(head[20..24].try_into().unwrap()) as usize;
+                if n < 61 || n > self.config.max_batch_bytes
+                    || pos + HEADER as u64 + n as u64 > seg.bytes { return Err(bad("fetch frame length")); }
+                let mut batch = vec![0; n];
+                file.read_exact(&mut batch)?;
+                epoch = validate(&head, &batch, expected, epoch)?;
+                if expected >= offset {
+                    if used.checked_add(n).is_none_or(|total| total > max_bytes) { return Ok(result); }
+                    used += n; result.push(batch);
+                }
+                pos += HEADER as u64 + n as u64;
+                expected += 1;
+            }
+        }
+        Ok(result)
+    }
+}
