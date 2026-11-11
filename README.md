@@ -8,11 +8,11 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 
 | Gate | Status |
 | --- | --- |
-| Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
+| Atto actor partition smoke | **EXECUTED_PASS**: 4 Java/GraalVM JUnit tests, [private CI #43102868051](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43102868051), audited 362-blob compiler subset |
 | Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
 | Official Kafka Java producer/consumer via host-only test double | HOST_ONLY_EXECUTED_PASS: 128 records at e93707e7 (not a real Atto guest) |
-| Official Kafka producer/consumer via REAL Atto actor | NOT_EXECUTED (Java compiler guest CI still pending) |
+| Official Kafka producer/consumer via REAL Atto actor | **EXECUTED_PASS**: 128-record acceptance [CI #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428) and **1,000-record stress PASS** [CI #43104031670](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43104031670), with exact binary keys/values/headers; NOT full compiler-tree certified |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
@@ -50,7 +50,7 @@ and a clear separation between test-only Java guest doubles and real AttoLang.
 
 `bash scripts/run-atto-actor-smoke.sh /absolute/oreslang-source.java`
 
-The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. This test is NOT_EXECUTED until receipts exist.
+The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. Real compiler-backed actor execution passed in the linked private CI carrier; this local checkout script still requires its own exact-head execution receipt.
 
 ## Safety
 
