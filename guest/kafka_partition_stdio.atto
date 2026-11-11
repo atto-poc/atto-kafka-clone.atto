@@ -7,7 +7,7 @@
 // One record per Kafka batch is enforced by the trusted transport until more
 // advanced variable-length offset allocation and native Bytes are supported.
 define actor KafkaPartitionActor as
-  let Array<string> batches;
+  let mut Array<string> batches;
   let int next_offset = 0;
   let int read_index = 0;
   let bool expecting_batch = false;

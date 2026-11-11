@@ -58,6 +58,21 @@ final class AttoKafkaCompilerGuestCanaryTest {
     }
 
     @Test
+    void actorArrayMutationRequiresExplicitMutableReferent() throws Exception {
+        String source = new String(
+                resource("partition_actor_smoke.atto"), StandardCharsets.UTF_8);
+        assertTrue(source.contains("let mut Array<string> records;"),
+                "mutable actor declaration must be explicit");
+        String readOnly = source.replace(
+                "let mut Array<string> records;", "let Array<string> records;");
+        IllegalArgumentException rejected = assertThrows(
+                IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(readOnly));
+        assertTrue(rejected.getMessage().contains("read-only field"),
+                "actor-owned Array without mut must fail closed: " + rejected.getMessage());
+    }
+
+    @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
     void actualActorCanAppendAndReadArrayRecords() throws Exception {
         execute("partition_actor_smoke.atto", null,

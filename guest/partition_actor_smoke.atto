@@ -5,7 +5,7 @@
 // whereas Map<int,string> is intentionally not a supported typed-map domain.
 // Upgrade to sealed state{} / critical handle_state only after executed compiler evidence.
 define actor KafkaPartitionSmoke as
-  let Array<string> records;
+  let mut Array<string> records;
   let int next_offset = 0;
   let bool expecting_record = false;
 
