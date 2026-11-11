@@ -56,6 +56,7 @@ public final class KafkaAttoTcpBridge {
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long admittedBytes = 0;
+        private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
         Guest(List<String> command) throws Exception {
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
@@ -130,7 +131,7 @@ public final class KafkaAttoTcpBridge {
             if (batch.length == 0 || batch.length > MAX_GUEST_BATCH)
                 throw new IOException("Atto batch exceeds bounded IPC cap");
             return execute(() -> {
-                if (admittedBytes > MAX_LOG_BYTES - batch.length)
+                if (admittedBytes > MAX_LOG_BYTES - batch.length || expectedNextOffset >= MAX_RECORDS)
                     throw new IOException("Atto append quota exceeded");
                 write("APPEND");
                 write(HEX.formatHex(batch));
@@ -141,7 +142,9 @@ public final class KafkaAttoTcpBridge {
                 long offset;
                 try { offset = Long.parseLong(offsetLine); }
                 catch (NumberFormatException invalid) { throw new IOException("bad Atto offset", invalid); }
-                if (offset < 0) throw new IOException("negative actor offset");
+                if (offset != expectedNextOffset)
+                    throw new IOException("Atto actor offset discontinuity: fail closed");
+                expectedNextOffset++; // verifier only; no host offset allocation
                 admittedBytes += batch.length; // host quota meter only, NOT offset authority
                 return offset;
             }, IPC_TIMEOUT_MS);
@@ -156,7 +159,11 @@ public final class KafkaAttoTcpBridge {
                 for (int i = 0; i <= MAX_RECORDS; i++) {
                     write("NEXT");
                     String reply = line();
-                    if ("END".equals(reply)) return List.copyOf(values);
+                    if ("END".equals(reply)) {
+                        if (values.size() != expectedNextOffset)
+                            throw new IOException("Atto snapshot lost/mismatched records");
+                        return List.copyOf(values);
+                    }
                     if ("ERR".equals(reply) || (reply.length() & 1) != 0
                             || reply.length() > MAX_GUEST_BATCH * 2)
                         throw new IOException("invalid Atto record reply");
@@ -230,6 +237,8 @@ public final class KafkaAttoTcpBridge {
         }
         if (compatible(request, 0, 3)) {
             KafkaRequests.Produce produce = KafkaRequests.produceV3(request.body());
+            if (produce.transactionalId() != null)
+                throw new KafkaWire.Malformed("transactions unsupported");
             if (produce.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only one topic/partition supported");
             KafkaRequests.ProducedPartition p = produce.partitions().get(0);
@@ -241,6 +250,8 @@ public final class KafkaAttoTcpBridge {
                 throw new KafkaWire.Malformed("only one record per batch supported");
             if (batches.get(0).producerId() != -1)
                 throw new KafkaWire.Malformed("idempotent producers not supported");
+            if ((batches.get(0).attributes() & 0x30) != 0)
+                throw new KafkaWire.Malformed("transaction/control batch unsupported");
             long offset = guest.append(p.recordBatches());
             if (produce.acks() == 0) return null; // protocol: no response
             return KafkaWire.responseFrame(request, KafkaResponses.produceV3(
@@ -248,13 +259,16 @@ public final class KafkaAttoTcpBridge {
         }
         if (compatible(request, 1, 4)) {
             KafkaRequests.Fetch fetch = KafkaRequests.fetchV4(request.body());
-            if (fetch.replicaId() != -1 || fetch.partitions().size() != 1)
+            if (fetch.replicaId() != -1 || fetch.isolationLevel() != 0
+                    || fetch.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only consumer fetch supported");
             KafkaRequests.FetchedPartition p = fetch.partitions().get(0);
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
             List<byte[]> snapshots = guest.snapshot();
             long highWatermark = snapshots.size();
+            if (p.offset() > highWatermark)
+                throw new KafkaWire.Malformed("fetch offset out of range");
             ByteArrayOutputStream batches = new ByteArrayOutputStream();
             for (int i = 0; i < snapshots.size(); i++) {
                 if (i < p.offset()) continue;
@@ -277,7 +291,7 @@ public final class KafkaAttoTcpBridge {
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
             long next = guest.snapshot().size();
-            long resolved = switch ((int) p.timestamp()) {
+            long resolved = switch (p.timestamp()) {
                 case -1 -> next; // latest
                 case -2 -> 0;    // earliest
                 default -> throw new KafkaWire.Malformed("timestamp lookup unsupported");

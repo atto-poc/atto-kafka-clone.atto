@@ -9,9 +9,9 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | Gate | Status |
 | --- | --- |
 | Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
-| Kafka TCP wire parser | NOT_EXECUTED until executable bridge tests |
+| Kafka TCP wire parser | HOST_ONLY_PASS at merge; new PR must execute fresh exact-head tests |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
-| Official Kafka producer/consumer interoperability | NOT_EXECUTED |
+| Official Kafka producer/consumer interoperability | NOT_EXECUTED (experimental loopback adapter is not verified Atto execution) |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
