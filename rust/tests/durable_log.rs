@@ -64,7 +64,7 @@ fn partial_header_recovers_last_confirmed_entry() {
     let file = segments(&root, ".log").pop().unwrap();
     let before = fs::metadata(&file).unwrap().len();
     OpenOptions::new().append(true).open(&file).unwrap()
-        .write_all(b"ATK2\x00").unwrap();
+        .write_all(b"ATK3\x00").unwrap();
     let recovered = Log::open(&root, cfg()).unwrap();
     assert_eq!(recovered.next_offset(), 1);
     assert_eq!(fs::metadata(file).unwrap().len(), before);
@@ -80,7 +80,7 @@ fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
     drop(log);
     let file = segments(&root, ".log").pop().unwrap();
     let data = fs::read(&file).unwrap();
-    let boundary = 28 + batch(0).len();
+    let boundary = 32 + batch(0).len();
     fs::write(&file, &data[..boundary + 45]).unwrap();
     let index = segments(&root, ".index").pop().unwrap();
     fs::write(&index, b"bad derived index").unwrap();
@@ -98,10 +98,24 @@ fn full_corruption_fails_instead_of_dropping_acknowledged_record() {
     drop(log);
     let file = segments(&root, ".log").pop().unwrap();
     let mut bytes = fs::read(&file).unwrap();
-    bytes[28 + 25] ^= 1;
+    bytes[32 + 25] ^= 1;
     fs::write(&file, &bytes).unwrap();
     assert!(Log::open(&root, cfg()).is_err());
     assert_eq!(fs::read(file).unwrap(), bytes);
+}
+#[test]
+fn forged_credible_length_cannot_trigger_torn_tail_discard() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    drop(log);
+    let file = segments(&root, ".log").pop().unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[23] = 200; // length grows beyond EOF, but header CRC no longer authenticates
+    fs::write(&file, &bytes).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "never truncate a CRC-invalid header");
+    assert_eq!(fs::read(file).unwrap(), bytes, "preserve corrupted file for investigation");
 }
 #[test]
 fn stale_epoch_gaps_duplicates_and_unstamped_batches_are_rejected() {
