@@ -206,7 +206,7 @@ public final class KafkaAttoTcpBridge {
     /** ApiVersions advertises only the exact implemented subset; no fake capabilities. */
     public static byte[] versions(KafkaWire.Request request) throws KafkaWire.Malformed {
         KafkaRequests.apiVersions(request);
-        final int[][] apis = {{0, 3, 3}, {1, 4, 4}, {2, 1, 1}, {3, 0, 0}, {18, 0, 3}};
+        final int[][] apis = {{0, 3, 3}, {1, 4, 4}, {2, 1, 1}, {3, 0, 0}, {18, 0, 4}};
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         KafkaWire.putI16(out, 0);
         boolean flexible = request.apiVersion() >= 3;

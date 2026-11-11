@@ -21,10 +21,10 @@ public final class KafkaRequests {
 
     public static void apiVersions(KafkaWire.Request request) throws KafkaWire.Malformed {
         int v = request.apiVersion();
-        if (request.apiKey() != 18 || v < 0 || v > 3)
+        if (request.apiKey() != 18 || v < 0 || v > 4)
             throw new KafkaWire.Malformed("unsupported ApiVersions version");
         KafkaWire.Cursor c = new KafkaWire.Cursor(request.body());
-        if (v == 3) {
+        if (v >= 3) {
             c.compactString(false, 256); // client software name
             c.compactString(false, 256); // version
             c.tags();

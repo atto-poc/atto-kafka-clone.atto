@@ -23,7 +23,7 @@ public final class KafkaProtocolProbe {
             KafkaWire.putI32(body, 1); // one supported API
             KafkaWire.putI16(body, 18); // ApiVersions
             KafkaWire.putI16(body, 0);
-            KafkaWire.putI16(body, 3);
+            KafkaWire.putI16(body, 4);
             if (request.apiVersion() >= 1) KafkaWire.putI32(body, 0); // throttle time
         } else {
             KafkaWire.putUnsigned(body, 2); // compact ARRAY length 1 + 1
