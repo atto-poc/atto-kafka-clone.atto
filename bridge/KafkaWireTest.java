@@ -245,6 +245,28 @@ public final class KafkaWireTest {
                 "Metadata ISR");
         metadataResponse.atEnd();
 
+        KafkaWire.Cursor metadataV1 = new KafkaWire.Cursor(
+                KafkaResponses.metadataV1("events", 0, "127.0.0.1", 9092, 1));
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 broker count/id");
+        ok("127.0.0.1".equals(metadataV1.legacyString(false, 128))
+                && metadataV1.i32() == 9092
+                && metadataV1.legacyString(true, 128) == null,
+                "Metadata v1 host, port, null rack");
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 controller and topic count");
+        ok(metadataV1.i16() == 0
+                && "events".equals(metadataV1.legacyString(false, 249))
+                && metadataV1.u8() == 0,
+                "Metadata v1 topic and is_internal");
+        ok(metadataV1.i32() == 1 && metadataV1.i16() == 0
+                && metadataV1.i32() == 0 && metadataV1.i32() == 1,
+                "Metadata v1 partition and leader");
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1
+                && metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 replicas and ISR");
+        metadataV1.atEnd();
+
         KafkaWire.Cursor produceResponse = new KafkaWire.Cursor(
                 KafkaResponses.produceV3("events", 0, (short) 0, 10, -1));
         ok(produceResponse.i32() == 1
