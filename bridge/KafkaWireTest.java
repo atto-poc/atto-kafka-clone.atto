@@ -75,7 +75,7 @@ public final class KafkaWireTest {
         return bytes;
     }
 
-    private static void recalcCrc(byte[] batch) {
+    public static void recalcCrc(byte[] batch) {
         CRC32C crc = new CRC32C();
         crc.update(batch, 21, batch.length - 21);
         ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putInt(17, (int) crc.getValue());
@@ -162,6 +162,10 @@ public final class KafkaWireTest {
         bad(hugeTag::tags, "tag bound");
 
         byte[] batch = validBatch();
+        String goldenHex = java.nio.file.Files.readString(
+                java.nio.file.Path.of(System.getProperty("kafka.golden.hex"))).trim();
+        ok(java.util.HexFormat.of().formatHex(batch).equals(goldenHex),
+                "Java batch encoding exactly equals independent Rust golden fixture");
         ok(batch.length == 69, "fixture batch bytes");
         ok(KafkaWire.parseBatches(batch).size() == 1, "magic2 CRC32C batch");
         ok(KafkaWire.parseBatches(batch).get(0).recordCount() == 1, "record count");

@@ -106,6 +106,8 @@ public final class KafkaBridgeHostTest {
             socket.getOutputStream().flush();
             byte[] response = KafkaWire.readFrame(socket.getInputStream());
             ok(response == null, "unsupported operation must close, not ACK");
+        } catch (SocketTimeoutException timeout) {
+            throw new AssertionError("socket timeout does not prove fail-closed rejection", timeout);
         } catch (IOException expected) {
             checks++;
         }
@@ -194,7 +196,27 @@ public final class KafkaBridgeHostTest {
                 malformed[3] = 2; // invalid acks
                 rejected(reject, 0, 3, 7, malformed);
             }
-            ok(latest(server.port) == 1, "bad requests do not append");
+            byte[] idempotent = KafkaWireTest.validBatch();
+            java.util.Arrays.fill(idempotent, 43, 51, (byte) 0); // producer ID 0
+            KafkaWireTest.recalcCrc(idempotent);
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 0, 3, 8, produce(idempotent, null));
+            }
+            byte[] control = KafkaWireTest.validBatch();
+            control[22] = 0x20;
+            KafkaWireTest.recalcCrc(control);
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 0, 3, 9, produce(control, null));
+            }
+            byte[] readCommitted = fetch(0);
+            readCommitted[16] = 1;
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 1, 4, 10, readCommitted);
+            }
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 2, 1, 11, offsets(0x0000_0001_ffff_ffffL));
+            }
+            ok(latest(server.port) == 1, "unsupported mode and long timestamps cannot mutate log");
             ExecutorService pool = Executors.newFixedThreadPool(4);
             try {
                 List<Future<Long>> futures = new ArrayList<>();
@@ -229,7 +251,7 @@ public final class KafkaBridgeHostTest {
                 try (Socket s = connect(server.port)) {
                     rejected(s, 0, 3, 21, produce(KafkaWireTest.validBatch(), null));
                 }
-            } else if (mode.equals("bad-hex")) {
+            } else if (mode.equals("bad-hex") || mode.equals("missing")) {
                 try (Socket s = connect(server.port)) {
                     ok(ackBase(exchange(s, 0, 3, 22, produce(KafkaWireTest.validBatch(), null))) == 0,
                             "mock append before corrupt fetch");
@@ -260,7 +282,8 @@ public final class KafkaBridgeHostTest {
                 }
                 case "RESET" -> { cursor = 0; out.println("OK"); }
                 case "NEXT" -> {
-                    if (mode.equals("bad-hex") && cursor < batches.size()) out.println("THIS_IS_NOT_HEX");
+                    if (mode.equals("missing")) out.println("END");
+                    else if (mode.equals("bad-hex") && cursor < batches.size()) out.println("THIS_IS_NOT_HEX");
                     else if (cursor == batches.size()) out.println("END");
                     else out.println(batches.get(cursor++));
                 }
@@ -279,6 +302,7 @@ public final class KafkaBridgeHostTest {
         brokenGuest("duplicate");
         brokenGuest("bad-ack");
         brokenGuest("bad-hex");
+        brokenGuest("missing");
         System.out.println("HOST_ONLY_KAFKA_BRIDGE_PASS assertions=" + checks
                 + " actor=TEST_DOUBLE ATTO_GUEST=NOT_EXECUTED");
     }

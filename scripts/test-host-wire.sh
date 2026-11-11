@@ -15,6 +15,6 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaTcpProbeTest.java" \
   "$root/bridge/KafkaAttoTcpBridge.java" \
   "$root/bridge/KafkaBridgeHostTest.java"
-java -ea -cp "$dir" KafkaWireTest
+java -ea -Dkafka.golden.hex="$root/fixtures/kafka_magic2_one_record.hex" -cp "$dir" KafkaWireTest
 java -ea -cp "$dir" KafkaTcpProbeTest
 java -ea -cp "$dir" KafkaBridgeHostTest
