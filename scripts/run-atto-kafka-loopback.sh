@@ -36,5 +36,17 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaRequests.java" \
   "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaAttoTcpBridge.java"
+# Force real compiler-backed actor/mailbox/stdio execution BEFORE opening TCP.
+# This is an IPC smoke, not Kafka wire conformance or durability evidence.
+if ! java -cp "$dir:$cp" AttoKafkaGuestMain "$guest" \
+    < "$root/guest/kafka_partition_stdio.input" > "$dir/guest.out"; then
+  echo "ATTO_KAFKA_REAL_GUEST=FAILED (no listener opened)" >&2
+  exit 1
+fi
+if ! diff -u "$root/guest/kafka_partition_stdio.expected" "$dir/guest.out"; then
+  echo "ATTO_KAFKA_REAL_GUEST_TRANSCRIPT=FAILED (no listener opened)" >&2
+  exit 1
+fi
+echo "ATTO_KAFKA_REAL_GUEST_IPC=EXECUTED_PASS"
 exec java -cp "$dir" KafkaAttoTcpBridge "$port" -- \
   java -cp "$dir:$cp" AttoKafkaGuestMain "$guest"

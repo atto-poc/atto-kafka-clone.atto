@@ -39,7 +39,9 @@ output ordering must be proven in real guest tests.
 `bash scripts/run-atto-kafka-loopback.sh /absolute/oreslang-source.java 19092`
 
 This requires the compiler checkout already built (including the conformance
-classpath file). Standard Kafka clients must be configured for non-idempotent
+classpath file). The launch script first executes the genuine `.atto` actor against
+`guest/kafka_partition_stdio.input` and checks `guest/kafka_partition_stdio.expected`.
+If execution or ordering fails, it exits **before binding TCP**. Standard Kafka clients must be configured for non-idempotent
 single-partition Produce while this subset is under validation.
 
 See `docs/CONFORMANCE.md` and issue #3 for the actual acceptance gate.
