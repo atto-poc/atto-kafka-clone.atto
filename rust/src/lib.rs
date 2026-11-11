@@ -109,3 +109,5 @@ pub fn inspect_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
     if region.left() != 0 { return Err("trailing batch"); }
     Ok(BatchInfo { base_offset: base, last_offset_delta: delta, record_count: count, leader_epoch })
 }
+
+pub mod durable;
