@@ -181,6 +181,8 @@ public final class KafkaWire {
             CRC32C computed = new CRC32C();
             computed.update(bytes, pos + 21, batchSize - 21);
             if ((int) computed.getValue() != crc) throw new Malformed("CRC32C mismatch");
+            if ((attributes & 0x7) == 0) KafkaRecords.validateUncompressed(bytes, pos + BATCH_HEADER_SIZE,
+                    batchSize - BATCH_HEADER_SIZE, recordCount, delta);
             result.add(new Batch(base, delta, leaderEpoch, attributes, recordCount,
                     firstTimestamp, maxTimestamp, producerId, producerEpoch, baseSequence, batchSize));
             if (result.size() > 8192) throw new Malformed("too many batches");

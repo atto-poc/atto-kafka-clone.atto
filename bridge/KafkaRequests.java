@@ -73,7 +73,10 @@ public final class KafkaRequests {
                 byte[] records = c.nullableBytes(KafkaWire.MAX_FRAME);
                 if (records == null || records.length == 0)
                     throw new KafkaWire.Malformed("no record batches");
-                KafkaWire.parseBatches(records);
+                for (KafkaWire.Batch batch : KafkaWire.parseBatches(records)) {
+                    if ((batch.attributes() & 0x7) != 0)
+                        throw new KafkaWire.Malformed("compressed records not yet supported");
+                }
                 parts.add(new ProducedPartition(topic, partition, records));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS)
                     throw new KafkaWire.Malformed("total partition count exceeds cap");
@@ -131,7 +134,7 @@ public final class KafkaRequests {
             for (int j = 0; j < nParts; j++) {
                 int p = c.i32();
                 long ts = c.i64();
-                if (p < 0 || !seen.add(topic + "\u0000" + p))
+                if (p < 0 || !seen.add(topic.length() + ":" + topic + ":" + p))
                     throw new KafkaWire.Malformed("invalid offset query");
                 parts.add(new OffsetQuery(topic, p, ts));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS) throw new KafkaWire.Malformed("too many partitions");

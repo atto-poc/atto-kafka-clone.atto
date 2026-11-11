@@ -75,6 +75,12 @@ public final class KafkaWireTest {
         return bytes;
     }
 
+    private static void recalcCrc(byte[] batch) {
+        CRC32C crc = new CRC32C();
+        crc.update(batch, 21, batch.length - 21);
+        ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putInt(17, (int) crc.getValue());
+    }
+
     private static byte[] produceBody(byte[] batch) {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         KafkaWire.putI16(b, -1); // null transactional ID
@@ -165,6 +171,18 @@ public final class KafkaWireTest {
         ok(KafkaWire.parseBatches(two).size() == 2, "concatenated batches");
         byte[] corrupt = batch.clone(); corrupt[corrupt.length - 2] ^= 1;
         bad(() -> KafkaWire.parseBatches(corrupt), "CRC32C corruption");
+        byte[] malformedRecord = batch.clone();
+        malformedRecord[66] = 6; // valueLength 3, but only one byte is present
+        recalcCrc(malformedRecord);
+        bad(() -> KafkaWire.parseBatches(malformedRecord), "CRC-valid malformed record still rejected");
+        byte[] malformedCount = batch.clone();
+        malformedCount[60] = 2;
+        recalcCrc(malformedCount);
+        bad(() -> KafkaWire.parseBatches(malformedCount), "CRC-valid record count mismatch");
+        byte[] compressed = batch.clone();
+        compressed[22] = 1; // gzip compression bit (without compression)
+        recalcCrc(compressed);
+        bad(() -> KafkaRequests.produceV3(produceBody(compressed)), "compressed Produce fail closed");
         byte[] badMagic = batch.clone(); badMagic[16] = 1;
         bad(() -> KafkaWire.parseBatches(badMagic), "reject legacy magic");
         byte[] badLength = batch.clone(); badLength[11] = (byte) 0xff;
