@@ -39,6 +39,14 @@ public final class KafkaOfficialClientContractTest {
         return bytes;
     }
 
+    private static byte[] key(int i) {
+        return new byte[]{0, (byte) i, (byte) 255, (byte)(i >>> 8)};
+    }
+
+    private static byte[] headerValue(int i) {
+        return new byte[]{'h', 0, (byte) (i ^ 0xa5)};
+    }
+
     private static Properties producerProperties(String bootstrap) {
         Properties p = new Properties();
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
@@ -102,7 +110,8 @@ public final class KafkaOfficialClientContractTest {
             require(producer.partitionsFor("events").size() == 1, "metadata partitions");
             for (int i = 0; i < count; i++) {
                 ProducerRecord<byte[], byte[]> record = new ProducerRecord<>(
-                        "events", 0, null, payload(i));
+                        "events", 0, null, key(i), payload(i));
+                record.headers().add("binary", headerValue(i));
                 RecordMetadata metadata = producer.send(record).get(12, TimeUnit.SECONDS);
                 require(metadata.partition() == 0, "partition index mismatch");
                 require(metadata.offset() == i, "non-contiguous actor offset " + i);
@@ -122,6 +131,12 @@ public final class KafkaOfficialClientContractTest {
                     require(record.offset() == received, "consumer offset mismatch");
                     require(Arrays.equals(record.value(), payload((int)received)),
                             "binary payload mismatch at offset " + received);
+                    require(Arrays.equals(record.key(), key((int) received)),
+                            "binary key mismatch at offset " + received);
+                    var header = record.headers().lastHeader("binary");
+                    require(header != null && Arrays.equals(header.value(),
+                            headerValue((int) received)),
+                            "binary header mismatch at offset " + received);
                     require(record.partition() == 0, "wrong consumer partition");
                     received++;
                 }
@@ -129,7 +144,7 @@ public final class KafkaOfficialClientContractTest {
             require(received == count, "missing records after poll");
         }
         System.out.println("OFFICIAL_KAFKA_JAVA_CLIENT_CONTRACT=PASS sent=" + sent +
-                " received=" + received + " topic=events partition=0 binary_payload=PASS");
+                " received=" + received + " topic=events partition=0 binary_key_value_headers=PASS");
         System.out.println("CLIENT_TEST_PROVENANCE=EXTERNAL_ENDPOINT_ONLY; " +
                 "Atto guest execution must be proven independently");
     }

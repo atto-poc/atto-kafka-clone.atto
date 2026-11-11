@@ -240,6 +240,8 @@ public final class KafkaAttoTcpBridge {
             KafkaRequests.Produce produce = KafkaRequests.produceV3(request.body());
             if (produce.transactionalId() != null)
                 throw new KafkaWire.Malformed("transactions unsupported");
+            if (produce.acks() == -1)
+                throw new KafkaWire.Malformed("acks=all unsupported without ISR replication");
             if (produce.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only one topic/partition supported");
             KafkaRequests.ProducedPartition p = produce.partitions().get(0);

@@ -34,3 +34,11 @@ performance and a genuine Atto compiler-backed runner.
 
 No Python tests. **EPHEMERAL, loopback-only.** No Kafka broker
 compatibility claim until official client tests use the real actor.
+
+## Safety coverage added
+
+The official Java producer/consumer now verifies binary **keys, values and
+Kafka record headers**, including NUL and non-UTF8 octets. Requests using
+`acks=all` are explicitly rejected by the experimental bridge until real
+Atto partition ISR/high-watermark replication exists. The live test uses
+`acks=1` and remains **ephemeral**, not durable.
