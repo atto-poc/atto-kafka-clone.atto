@@ -1,0 +1,33 @@
+name: Host-only Kafka wire safety
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  kafka-wire:
+    name: Java codec + negative tests (HOST_ONLY; Atto guest NOT_EXECUTED)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Executed source and fixture identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "BRIDGE_SHA=$(git hash-object bridge/KafkaWire.java)"
+          echo "ATTO_FIXTURE_SHA=$(git hash-object guest/partition_actor_smoke.atto)"
+          echo "ATTO_GUEST=NOT_EXECUTED"
+      - name: Compile and run host-only protocol tests
+        shell: bash
+        run: bash scripts/test-host-wire.sh

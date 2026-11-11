@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+command -v javac >/dev/null || { echo 'JDK 21+ required' >&2; exit 69; }
+command -v java >/dev/null || { echo 'JDK 21+ required' >&2; exit 69; }
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+javac --release 21 -d "$dir" \
+  "$root/bridge/KafkaWire.java" \
+  "$root/bridge/KafkaRequests.java" \
+  "$root/bridge/KafkaProtocolProbe.java" \
+  "$root/bridge/KafkaWireTest.java"
+java -ea -cp "$dir" KafkaWireTest
