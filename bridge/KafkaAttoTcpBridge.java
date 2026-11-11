@@ -12,6 +12,7 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -28,7 +29,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * EXPERIMENTAL / NOT_EXECUTED WITH ATTO: loopback-only, ephemeral Kafka v0-v4
+ * EXPERIMENTAL: loopback-only Kafka v0-v4
  * binary TCP adapter. The child Atto actor exclusively owns records/offsets.
  * The host decodes requests, rewrites Kafka batch base-offset fields (not CRC),
  * and returns responses using actor-issued offsets. There is NO Java log map.
@@ -39,8 +40,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class KafkaAttoTcpBridge {
     private static final int MAX_CLIENTS = 16;
     private static final int MAX_GUEST_BATCH = 64 * 1024;
-    private static final int MAX_LOG_BYTES = 8 * 1024 * 1024;
-    private static final int MAX_RECORDS = 4096;
+    private static final int MAX_LOG_BYTES = 256 * 1024 * 1024;
+    private static final int MAX_RECORDS = PartitionDiskLog.MAX_RECORDS;
     private static final long IPC_TIMEOUT_MS = 10_000;
     private static final HexFormat HEX = HexFormat.of();
     private static final String TOPIC = "events";
@@ -55,10 +56,11 @@ public final class KafkaAttoTcpBridge {
         private final BufferedWriter out;
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private PartitionDiskLog disk;
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
-        Guest(List<String> command) throws Exception {
+        Guest(List<String> command, Path durableDir) throws Exception {
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -88,6 +90,28 @@ public final class KafkaAttoTcpBridge {
                 String ready = execute(() -> line(), 20_000);
                 if (!"READY".equals(ready) || !process.isAlive())
                     throw new IOException("Atto actor guest failed startup");
+                if (durableDir != null) {
+                    disk = PartitionDiskLog.open(durableDir);
+                    // Replay must complete BEFORE TCP bind. The Atto actor restores
+                    // its own record array and independently issues every offset.
+                    execute(() -> {
+                        disk.replay((offset, batch) -> {
+                            write("RECOVER");
+                            write(HEX.formatHex(batch));
+                            String actorOffset = line();
+                            String acknowledgement = line();
+                            if (!Long.toString(offset).equals(actorOffset)
+                                    || !"RECOVERED".equals(acknowledgement)
+                                    || offset != expectedNextOffset)
+                                throw new IOException("Atto recovery offset/epoch mismatch");
+                            if (admittedBytes > MAX_LOG_BYTES - batch.length)
+                                throw new IOException("replay quota exceeded");
+                            expectedNextOffset++;
+                            admittedBytes += batch.length;
+                        });
+                        return null;
+                    }, 120_000);
+                }
             } catch (Exception failure) {
                 close();
                 throw failure;
@@ -133,17 +157,26 @@ public final class KafkaAttoTcpBridge {
             return execute(() -> {
                 if (admittedBytes > MAX_LOG_BYTES - batch.length || expectedNextOffset >= MAX_RECORDS)
                     throw new IOException("Atto append quota exceeded");
-                write("APPEND");
+                write(disk == null ? "APPEND" : "PREPARE");
                 write(HEX.formatHex(batch));
                 String offsetLine = line(); // printed by Atto actor, not by Java
                 String ack = line();
-                if (!"APPENDED".equals(ack) || !offsetLine.matches("(0|[1-9][0-9]{0,17})"))
-                    throw new IOException("invalid Atto append ACK");
+                String expectedAck = disk == null ? "APPENDED" : "PREPARED";
+                if (!expectedAck.equals(ack) || !offsetLine.matches("(0|[1-9][0-9]{0,17})"))
+                    throw new IOException("invalid Atto append reservation/ACK");
                 long offset;
                 try { offset = Long.parseLong(offsetLine); }
                 catch (NumberFormatException invalid) { throw new IOException("bad Atto offset", invalid); }
                 if (offset != expectedNextOffset)
                     throw new IOException("Atto actor offset discontinuity: fail closed");
+                if (disk != null) {
+                    // Disk I/O occurs AFTER actor PREPARE returns, never within an
+                    // actor critical method. Only COMMIT makes it fetch-visible.
+                    disk.append(offset, batch); // fsync every record or fail closed
+                    write("COMMIT");
+                    if (!"APPENDED".equals(line()))
+                        throw new IOException("Atto actor did not commit durable record");
+                }
                 expectedNextOffset++; // verifier only; no host offset allocation
                 admittedBytes += batch.length; // host quota meter only, NOT offset authority
                 return offset;
@@ -196,6 +229,7 @@ public final class KafkaAttoTcpBridge {
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
+            try { if (disk != null) disk.close(); } catch (IOException ignored) { }
         }
     }
 
@@ -323,12 +357,21 @@ public final class KafkaAttoTcpBridge {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 4 || !args[0].matches("[0-9]{1,5}") || !"--".equals(args[1]))
-            throw new IllegalArgumentException("usage: KafkaAttoTcpBridge PORT -- <real-atto-guest-command...>");
+        if (args.length < 4 || !args[0].matches("[0-9]{1,5}"))
+            throw new IllegalArgumentException("usage: KafkaAttoTcpBridge PORT [--durable-dir PATH] -- <guest-command...>");
         int port = Integer.parseInt(args[0]);
         if (port < 1 || port > 65535) throw new IllegalArgumentException("invalid port");
-        List<String> command = Arrays.asList(args).subList(2, args.length);
-        try (Guest guest = new Guest(command);
+        Path durableDir = null;
+        int separator = 1;
+        if ("--durable-dir".equals(args[1])) {
+            if (args.length < 6) throw new IllegalArgumentException("durable directory missing");
+            durableDir = Path.of(args[2]);
+            separator = 3;
+        }
+        if (!"--".equals(args[separator]) || separator + 1 >= args.length)
+            throw new IllegalArgumentException("missing guest command separator");
+        List<String> command = Arrays.asList(args).subList(separator + 1, args.length);
+        try (Guest guest = new Guest(command, durableDir);
              ServerSocket listener = new ServerSocket()) {
             listener.setReuseAddress(false);
             listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), MAX_CLIENTS);
@@ -336,7 +379,9 @@ public final class KafkaAttoTcpBridge {
             ThreadPoolExecutor pool = new ThreadPoolExecutor(MAX_CLIENTS, MAX_CLIENTS,
                     0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_CLIENTS),
                     new ThreadPoolExecutor.AbortPolicy());
-            System.err.println("ATTO_KAFKA_EXPERIMENTAL_EPHEMERAL=127.0.0.1:" + port);
+            System.err.println(durableDir == null
+                    ? "ATTO_KAFKA_EXPERIMENTAL_EPHEMERAL=127.0.0.1:" + port
+                    : "ATTO_KAFKA_EXPERIMENTAL_DURABLE=127.0.0.1:" + port);
             try {
                 while (true) {
                     Socket accepted = listener.accept();

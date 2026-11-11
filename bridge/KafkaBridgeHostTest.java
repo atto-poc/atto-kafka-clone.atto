@@ -123,15 +123,24 @@ public final class KafkaBridgeHostTest {
         final Process process;
         final int port;
 
-        Running(String mode) throws Exception {
+        Running(String mode) throws Exception { this(mode, null); }
+
+        Running(String mode, Path durableDir) throws Exception {
             try (ServerSocket reservation = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
                 port = reservation.getLocalPort();
             }
             String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
             String cp = System.getProperty("java.class.path");
-            process = new ProcessBuilder(java, "-cp", cp, "KafkaAttoTcpBridge",
-                    Integer.toString(port), "--", java, "-cp", cp, "KafkaBridgeHostTest",
-                    "test-guest-" + mode).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            ArrayList<String> command = new ArrayList<>(List.of(
+                    java, "-cp", cp, "KafkaAttoTcpBridge", Integer.toString(port)));
+            if (durableDir != null) {
+                command.add("--durable-dir");
+                command.add(durableDir.toString());
+            }
+            command.addAll(List.of("--", java, "-cp", cp, "KafkaBridgeHostTest",
+                    "test-guest-" + mode));
+            process = new ProcessBuilder(command)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             for (int i = 0; i < 100; i++) {
                 if (!process.isAlive()) throw new AssertionError("host bridge exited before listening");
                 try (Socket ignored = connect(port)) { return; }
@@ -268,12 +277,55 @@ public final class KafkaBridgeHostTest {
         }
     }
 
+    private static void durableDoubleRecovery() throws Exception {
+        Path dir = java.nio.file.Files.createTempDirectory("atto-kafka-host-disk-");
+        try {
+            try (Running first = new Running("normal", dir)) {
+                try (Socket client = connect(first.port)) {
+                    ok(ackBase(exchange(client, 0, 3, 400, produce(KafkaWireTest.validBatch(), null)))
+                            == 0L, "fsynced first actor reservation");
+                    ok(ackBase(exchange(client, 0, 3, 401, produce(KafkaWireTest.validBatch(), null)))
+                            == 1L, "fsynced second actor reservation");
+                }
+            }
+            try (Running restarted = new Running("normal", dir)) {
+                ok(latest(restarted.port) == 2, "recovery preserved actor offset");
+                try (Socket client = connect(restarted.port)) {
+                    ok(ackBase(exchange(client, 0, 3, 402,
+                            produce(KafkaWireTest.validBatch(), null))) == 2L,
+                            "restart append offset continuity");
+                }
+            }
+            try (var names = java.nio.file.Files.list(dir)) {
+                Path segment = names.filter(p -> p.toString().endsWith(".seg"))
+                        .findFirst().orElseThrow();
+                try (var ch = java.nio.channels.FileChannel.open(segment,
+                        java.nio.file.StandardOpenOption.WRITE)) {
+                    ch.write(ByteBuffer.wrap(new byte[] {42}), 21);
+                    ch.force(true);
+                }
+            }
+            try (Running shouldFail = new Running("normal", dir)) {
+                throw new AssertionError("corrupt disk must prevent listener startup");
+            } catch (AssertionError denied) {
+                ok(denied.getMessage().contains("before listening"),
+                        "corrupt disk denied listener before TCP bind");
+            }
+        } finally {
+            try (var paths = java.nio.file.Files.walk(dir)) {
+                for (Path p : paths.sorted(java.util.Comparator.reverseOrder()).toList())
+                    java.nio.file.Files.deleteIfExists(p);
+            }
+        }
+    }
+
     /** Strictly a test double; not part of the actual Atto guest or broker. */
     private static void fakeGuest(String mode) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.US_ASCII));
         PrintWriter out = new PrintWriter(System.out, true, StandardCharsets.US_ASCII);
         ArrayList<String> batches = new ArrayList<>();
         int cursor = 0;
+        String staged = null;
         out.println("READY");
         for (String op; (op = reader.readLine()) != null;) {
             switch (op) {
@@ -285,6 +337,28 @@ public final class KafkaBridgeHostTest {
                     long offset = mode.equals("duplicate") ? 0 : batches.size();
                     batches.add(raw);
                     out.println(offset);
+                    out.println("APPENDED");
+                }
+                case "PREPARE", "RECOVER" -> {
+                    String raw = reader.readLine();
+                    if (raw == null || raw.length() > 2 * 64 * 1024) return;
+                    try { HEX.parseHex(raw); } catch (IllegalArgumentException bad) { return; }
+                    if (op.equals("PREPARE")) {
+                        if (staged != null) { out.println("ERR"); continue; }
+                        staged = raw;
+                        out.println(batches.size());
+                        out.println("PREPARED");
+                    } else {
+                        if (staged != null) { out.println("ERR"); continue; }
+                        out.println(batches.size());
+                        batches.add(raw);
+                        out.println("RECOVERED");
+                    }
+                }
+                case "COMMIT" -> {
+                    if (staged == null) { out.println("ERR"); continue; }
+                    batches.add(staged);
+                    staged = null;
                     out.println("APPENDED");
                 }
                 case "RESET" -> { cursor = 0; out.println("OK"); }
@@ -310,6 +384,7 @@ public final class KafkaBridgeHostTest {
         brokenGuest("bad-ack");
         brokenGuest("bad-hex");
         brokenGuest("missing");
+        durableDoubleRecovery();
         System.out.println("HOST_ONLY_KAFKA_BRIDGE_PASS assertions=" + checks
                 + " actor=TEST_DOUBLE ATTO_GUEST=NOT_EXECUTED");
     }

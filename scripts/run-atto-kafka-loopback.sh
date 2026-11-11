@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# EXPERIMENTAL Atto-owned, single-topic, EPHEMERAL Kafka TCP bridge.
+# EXPERIMENTAL Atto-owned, single-topic, Kafka TCP bridge (durable mode opt-in).
 # Requires real local compiler; NEVER host-implements the partition log.
 set -euo pipefail
-if (( $# < 1 || $# > 2 )); then
-  echo "usage: $0 /absolute/oreslang-source.java-checkout [port(default=19092)]" >&2
+if (( $# < 1 || $# > 3 )); then
+  echo "usage: $0 /absolute/oreslang-source.java-checkout [port(default=19092)] [absolute-durable-dir]" >&2
   exit 64
 fi
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 compiler="$(cd "$1" && pwd -P)"
 port="${2:-19092}"
+durable_dir="${3:-}"
+if [[ -n "$durable_dir" && "$durable_dir" != /* ]]; then
+  echo "durable directory must be absolute" >&2; exit 64
+fi
 if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
   echo "invalid port" >&2
   exit 64
@@ -57,6 +61,7 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaRecords.java" \
   "$root/bridge/KafkaRequests.java" \
   "$root/bridge/KafkaResponses.java" \
+  "$root/bridge/PartitionDiskLog.java" \
   "$root/bridge/KafkaAttoTcpBridge.java"
 # Force real compiler-backed actor/mailbox/stdio execution BEFORE opening TCP.
 # This is an IPC smoke, not Kafka wire conformance or durability evidence.
@@ -70,5 +75,9 @@ if ! diff -u "$root/guest/kafka_partition_stdio.expected" "$dir/guest.out"; then
   exit 1
 fi
 echo "ATTO_KAFKA_REAL_GUEST_IPC=EXECUTED_PASS"
+if [[ -n "$durable_dir" ]]; then
+  exec java -cp "$dir" KafkaAttoTcpBridge "$port" --durable-dir "$durable_dir" -- \
+    java -cp "$dir:$cp" AttoKafkaGuestMain "$guest"
+fi
 exec java -cp "$dir" KafkaAttoTcpBridge "$port" -- \
   java -cp "$dir:$cp" AttoKafkaGuestMain "$guest"

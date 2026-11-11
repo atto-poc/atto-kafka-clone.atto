@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod disk_log;
 //! Independent Rust oracle for uncompressed Kafka magic-2 record batches.
 //! TEST-ONLY. No Kafka broker, disk persistence, or Atto guest implementation.
 #[derive(Debug, PartialEq, Eq)]

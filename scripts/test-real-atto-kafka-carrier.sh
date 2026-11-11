@@ -71,6 +71,7 @@ javac --release 21 -cp "$compiler_cp" -d "$tmp/classes" \
   "$kafka/bridge/KafkaRecords.java" \
   "$kafka/bridge/KafkaRequests.java" \
   "$kafka/bridge/KafkaResponses.java" \
+  "$kafka/bridge/PartitionDiskLog.java" \
   "$kafka/bridge/KafkaAttoTcpBridge.java"
 javac --release 21 -cp "$tmp/classes:$client_cp" -d "$tmp/classes" \
   "$kafka/tests/official-client/KafkaOfficialClientContractTest.java"
