@@ -17,8 +17,8 @@ runner attempt, actual jobs/steps, backend, assertions and failure classificatio
 
 | API | Key | Starting range | Gate |
 |---|---:|---|---|
-| ApiVersions | 18 | v0 and v3 | protocol parser |
-| Metadata | 3 | v0 | broker |
+| ApiVersions | 18 | v0, v3, v4 | host protocol tests |
+| Metadata | 3 | v0, v1 | host protocol tests |
 | Produce | 0 | v3 | broker/durable |
 | Fetch | 1 | v4 | broker/durable |
 | ListOffsets | 2 | v1 | broker |

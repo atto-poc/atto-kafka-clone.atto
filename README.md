@@ -11,7 +11,8 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
 | Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
-| Official Kafka producer/consumer interoperability | NOT_EXECUTED (experimental loopback adapter is not verified Atto execution) |
+| Official Kafka Java producer/consumer via host-only test double | HOST_ONLY_EXECUTED_PASS: 128 records at e93707e7 (not a real Atto guest) |
+| Official Kafka producer/consumer via REAL Atto actor | NOT_EXECUTED (Java compiler guest CI still pending) |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
@@ -61,3 +62,20 @@ Development endpoints must bind `127.0.0.1` only. No public listener until TLS, 
 - Kafka record batch format: https://apache.googlesource.com/kafka/+/HEAD/docs/implementation/message-format.md
 
 Apache Kafka is a trademark of the Apache Software Foundation. This is an independent compatibility project.
+
+## Real guest admission and pinning
+
+The authoritative compiler-backed Java JUnit test lives in
+`tests/compiler/AttoKafkaCompilerGuestCanaryTest.java`; see
+[real-guest admission](docs/REAL_ATTO_JAVA_GUEST_GATE.md).
+The real broker preflight requires a **clean, exact pinned compiler SHA** and
+rebuilds that compiler from source; it does not accept stale `target/classes`.
+
+```bash
+compiler=/absolute/path/to/oreslang-source.java
+export ATTO_COMPILER_EXPECTED_HEAD="$(git -C "$compiler" rev-parse HEAD)"
+bash scripts/test-official-kafka-clients-real-atto.sh "$compiler" 19092 128
+```
+
+A compiler build, actor fixture, or TCP protocol failure is an explicit
+failure. The test-only Java guest double is never substituted for real Atto.

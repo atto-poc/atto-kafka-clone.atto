@@ -35,3 +35,11 @@ Evidence classifications:
 If any test fails, **do not** replace the Atto actor with a Java Map,
 Java Array, or Java guest double. Keep the real Atto gate failed and
 fix the compiler or guest source at the exact failing stage.
+
+## Local reproducibility pin
+
+`run-atto-kafka-loopback.sh` requires `ATTO_COMPILER_EXPECTED_HEAD` to
+match the clean tracked compiler checkout. It recompiles that exact checkout
+with Maven and writes the dependency classpath before running the actor IPC
+preflight. This prevents reusing stale `target/classes` from a different
+compiler branch as purported real Atto proof.

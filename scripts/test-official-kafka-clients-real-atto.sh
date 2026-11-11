@@ -7,7 +7,11 @@ if (( $# < 1 || $# > 3 )); then
   exit 64
 fi
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-compiler="$1"
+compiler="$(cd "$1" && pwd -P)"
+if [[ ! "${ATTO_COMPILER_EXPECTED_HEAD:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "NOT_EXECUTED: pin ATTO_COMPILER_EXPECTED_HEAD before running real Atto gate" >&2
+  exit 64
+fi
 port="${2:-19092}"
 count="${3:-24}"
 for tool in mvn javac java git; do command -v "$tool" >/dev/null || exit 69; done
