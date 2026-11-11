@@ -184,7 +184,8 @@ impl Log {
         head[4..12].copy_from_slice(&offset.to_be_bytes());
         head[12..20].copy_from_slice(&epoch.to_be_bytes());
         head[20..24].copy_from_slice(&(batch.len() as u32).to_be_bytes());
-        head[24..28].copy_from_slice(&checksum(&head, batch).to_be_bytes());
+        let crc = checksum(&head, batch);
+        head[24..28].copy_from_slice(&crc.to_be_bytes());
         validate(&head, batch, offset, self.epoch)?;
         let size = HEADER as u64 + batch.len() as u64;
         if size > self.config.max_segment_bytes || self.bytes.checked_add(size)
