@@ -9,7 +9,7 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | Gate | Status |
 | --- | --- |
 | Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
-| Kafka TCP wire parser | HOST_ONLY_PASS at merge; new PR must execute fresh exact-head tests |
+| Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
 | Official Kafka producer/consumer interoperability | NOT_EXECUTED (experimental loopback adapter is not verified Atto execution) |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
@@ -30,6 +30,20 @@ See `docs/ARCHITECTURE.md`, `docs/CONFORMANCE.md` and `docs/ROADMAP.md`.
 ## Run the executed host-only protocol tests
 
 `bash scripts/test-host-wire.sh` (JDK 21+) compiles the strict Kafka wire codec, 40+ adversarial assertions, deterministic fuzz and a real loopback ApiVersions TCP handshake. The probe is **not a Kafka broker** and never acknowledges Produce/Fetch. Optional manual invocation: compile bridge sources with `javac --release 21`, then run `KafkaProtocolProbe 19092` on loopback.
+
+## Java + Rust hardening tests
+
+`bash scripts/test-host-wire.sh` (JDK 21+) executes strict Java
+Kafka protocol, real loopback socket, and test-only stand-in guest transport
+negative tests. No host-only test is evidence of actual Atto actor execution.
+
+`cargo test --offline --manifest-path rust/Cargo.toml` (Rust 1.85+) runs
+dependency-free independent CRC32C and magic-2 record validation using a
+shared golden Kafka binary fixture.
+
+See [2026-11-11 hardening audit](docs/HARDENING_AUDIT_2026-11-11.md)
+for exact-source evidence, security fixes, remaining known blockers,
+and a clear separation between test-only Java guest doubles and real AttoLang.
 
 ## Run a real Atto actor guest (requires compiler checkout)
 

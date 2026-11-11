@@ -55,3 +55,19 @@ ready from metadata-quorum tests.
 - precise compiler/guest/backend identity for Java, LLVM, .NET, Wasm, Forge
 
 Until these execute, the repository is an implementation *foundation*, not a working broker.
+
+
+## Atto actor ingress parity gate (not executed)
+
+The production actor interface must conform to the accepted AttoLang
+contextual `external mtd` semantics: `init` is private, zero-argument,
+void and invoked only by spawn/activation; `receive` is private,
+takes one `ActorMail<T>`, returns void, and is invoked only by runtime
+mailbox delivery. Public method/export visibility is distinct from runtime
+external-ingress authority. Direct or captured calls to these entrypoints
+must be rejected by compiler negative tests.
+
+The current experimental guest is intentionally a **legacy compatibility
+fixture** using `on_start` and `receive`. Do not claim that this fixture
+proves the new grammar/ownership implementation; add compiler-backed
+acceptance before switching the executable path.
