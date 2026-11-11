@@ -146,7 +146,8 @@ pub async routine main(): void {
         await worker.get_done();
         return;
       fi
-      worker.send("APPEND");
+      // Preserve the command: PREPARE/RECOVER must never become APPEND.
+      worker.send(op);
       worker.send(batch.unwrap());
     elseif op == "RESET" || op == "NEXT" || op == "COMMIT" || op == "MODE_DURABLE"; do
       worker.send(op);
