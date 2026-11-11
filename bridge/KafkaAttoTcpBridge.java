@@ -314,7 +314,8 @@ public final class KafkaAttoTcpBridge {
                 }
             }
         } catch (IOException rejected) {
-            System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName());
+            System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName()
+                    + " reason=" + String.valueOf(rejected.getMessage()));
         }
     }
 
