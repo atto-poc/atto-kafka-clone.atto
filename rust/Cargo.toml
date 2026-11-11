@@ -1,0 +1,10 @@
+[package]
+name = "atto-kafka-wire-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# No dependencies: independent HOST_ONLY test oracle, not an Atto backend.
