@@ -1,0 +1,9 @@
+// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
+// Track producer ID/epoch, sequence fencing, prepare/commit/abort markers,
+// last stable offset and aborted transactions. Do not claim EOS until tested.
+define serial actor TransactionCoordinator as
+  state {
+    let u64 coordinator_epoch: 0;
+    let bool fenced: false;
+  }
+end

@@ -1,0 +1,12 @@
+// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
+// KRaft consensus applies to metadata, NOT one Raft group per data partition.
+// Persist term/vote before responses; bind elections to epochs; snapshots
+// carry log identity and checksums. Quorum is majority, never just an ISR.
+define serial actor MetadataController as
+  state {
+    let u64 current_term: 0;
+    let u64 commit_index: 0;
+    let u64 last_applied: 0;
+    let bool leader: false;
+  }
+end

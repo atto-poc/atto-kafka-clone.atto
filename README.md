@@ -27,6 +27,16 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 
 See `docs/ARCHITECTURE.md`, `docs/CONFORMANCE.md` and `docs/ROADMAP.md`.
 
+## Run the executed host-only protocol tests
+
+`bash scripts/test-host-wire.sh` (JDK 21+) compiles the strict Kafka wire codec, 40+ adversarial assertions, deterministic fuzz and a real loopback ApiVersions TCP handshake. The probe is **not a Kafka broker** and never acknowledges Produce/Fetch. Optional manual invocation: compile bridge sources with `javac --release 21`, then run `KafkaProtocolProbe 19092` on loopback.
+
+## Run a real Atto actor guest (requires compiler checkout)
+
+`bash scripts/run-atto-actor-smoke.sh /absolute/oreslang-source.java`
+
+The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. This test is NOT_EXECUTED until receipts exist.
+
 ## Safety
 
 Development endpoints must bind `127.0.0.1` only. No public listener until TLS, authentication, authorization, quotas and failure handling are implemented and tested.

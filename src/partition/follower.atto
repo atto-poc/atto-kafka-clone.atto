@@ -1,0 +1,12 @@
+// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
+// Followers fetch from the active leader, verify epochs and predecessor
+// offsets, durably append and advance replicated progress.
+// Followers must truncate divergent tails only under a newer fenced epoch.
+define serial actor PartitionFollower as
+  state {
+    let u64 leader_epoch: 0;
+    let u64 log_end_offset: 0;
+    let u64 high_watermark: 0;
+    let bool fenced: true;
+  }
+end
