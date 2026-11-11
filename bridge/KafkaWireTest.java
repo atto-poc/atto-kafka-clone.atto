@@ -197,6 +197,17 @@ public final class KafkaWireTest {
         ok(Arrays.equals(batch, produced.partitions().get(0).recordBatches()), "batch opaque bytes preserved");
         byte[] pBad = produceBody(corrupt);
         bad(() -> KafkaRequests.produceV3(pBad), "Produce rejects corrupt batch");
+        ByteArrayOutputStream transactional = new ByteArrayOutputStream();
+        str(transactional, "tx-1");
+        byte[] plain = produceBody(batch);
+        transactional.writeBytes(Arrays.copyOfRange(plain, 2, plain.length));
+        ok("tx-1".equals(KafkaRequests.produceV3(transactional.toByteArray()).transactionalId()),
+                "transaction identity must remain visible for fail-closed routing");
+        byte[] txBatch = batch.clone();
+        txBatch[22] = 16;
+        recalcCrc(txBatch);
+        ok((KafkaWire.parseBatches(txBatch).get(0).attributes() & 0x10) != 0,
+                "transaction bit preserved for broker admission rejection");
 
         KafkaRequests.Fetch fetched = KafkaRequests.fetchV4(fetchBody(500));
         ok(fetched.partitions().size() == 1 && fetched.partitions().get(0).offset() == 0, "Fetch v4 parsed");

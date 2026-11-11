@@ -230,6 +230,8 @@ public final class KafkaAttoTcpBridge {
         }
         if (compatible(request, 0, 3)) {
             KafkaRequests.Produce produce = KafkaRequests.produceV3(request.body());
+            if (produce.transactionalId() != null)
+                throw new KafkaWire.Malformed("transactions not supported");
             if (produce.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only one topic/partition supported");
             KafkaRequests.ProducedPartition p = produce.partitions().get(0);
@@ -241,6 +243,8 @@ public final class KafkaAttoTcpBridge {
                 throw new KafkaWire.Malformed("only one record per batch supported");
             if (batches.get(0).producerId() != -1)
                 throw new KafkaWire.Malformed("idempotent producers not supported");
+            if ((batches.get(0).attributes() & 0x30) != 0)
+                throw new KafkaWire.Malformed("transaction/control batch not supported");
             long offset = guest.append(p.recordBatches());
             if (produce.acks() == 0) return null; // protocol: no response
             return KafkaWire.responseFrame(request, KafkaResponses.produceV3(
