@@ -1,0 +1,9 @@
+target/
+build/
+out/
+.gradle/
+*.class
+*.log
+*.tmp
+var/
+.DS_Store
