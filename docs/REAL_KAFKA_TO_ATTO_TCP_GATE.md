@@ -38,3 +38,14 @@ ATTO_KAFKA_REAL_JAVA_CLIENT=EXECUTED_PASS count=128
 ```
 
 Kafka source Git head `b945400abaa039103176b33903eab12f26af51b7`, carrier commit `d109bf682fd189e79d6a7a08d7e5095b5cb43208`, carrier Git tree `b44f3a5021dbff0241344d59c711a341d742bfc4`. Carrier compiler uses the audited 362-blob source subset with one additional exact stdin Option typing hunk from compiler PR #2883. This is **functional M1 evidence on a source subset**, not proof of a complete compiler build from exact upstream head or durable Kafka semantics.
+
+## Additional real-Atto 1,000-record stress proof
+
+[Private CI run #43104031670](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43104031670) completed successfully with **11 executed CI steps**. After four actual Java/GraalVM Atto actor JUnit tests passed, the unmodified Kafka Java client produced and consumed **1,000/1,000 records** over TCP to the actual compiled `.atto` actor. All consecutive offsets and binary keys, values, headers verified:
+
+```
+OFFICIAL_KAFKA_JAVA_CLIENT_CONTRACT=PASS sent=1000 received=1000 topic=events partition=0 binary_key_value_headers=PASS
+ATTO_KAFKA_REAL_JAVA_CLIENT=EXECUTED_PASS count=1000
+```
+
+The Kafka source tested was `b945400abaa039103176b33903eab12f26af51b7`; private carrier commit `6b0f3ef3c69e33bd22cd00cc9453c235b0929269`; carrier Git tree `cbc172e77acac1286b255a77e88f77ac5fb87c1c`. It remains a **362-blob partial compiler source mirror** with audited patches, not a full exact-head compiler build. The current full-log snapshots, 4,096 record admission limit, ephemeral memory storage, absence of durable ACK/fsync, and lack of TLS/auth/replication preclude 10,000-record and production-readiness claims. This is a functional stress regression, **not** throughput or latency benchmarking.

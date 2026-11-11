@@ -12,7 +12,7 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
 | Official Kafka Java producer/consumer via host-only test double | HOST_ONLY_EXECUTED_PASS: 128 records at e93707e7 (not a real Atto guest) |
-| Official Kafka producer/consumer via REAL Atto actor | **EXECUTED_PASS**: 128 records produced/consumed with exact binary keys/values/headers, [private CI #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428); NOT full compiler-tree certified |
+| Official Kafka producer/consumer via REAL Atto actor | **EXECUTED_PASS**: 128-record acceptance [CI #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428) and **1,000-record stress PASS** [CI #43104031670](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43104031670), with exact binary keys/values/headers; NOT full compiler-tree certified |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
