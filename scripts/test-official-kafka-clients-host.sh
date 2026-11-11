@@ -37,7 +37,7 @@ java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" -- \
   java -cp "$tmp/classes" KafkaBridgeHostTest test-guest-normal \
   > "$tmp/server.out" 2> "$tmp/server.err" &
 server_pid=$!
-if ! java -cp "$tmp/classes:$deps" KafkaOfficialClientContractTest --port "$port" 24; then
+if ! java -cp "$tmp/classes:$deps" KafkaOfficialClientContractTest --port "$port" 128; then
   echo "HOST_ONLY_OFFICIAL_KAFKA_CLIENT=FAIL" >&2
   tail -n 80 "$tmp/server.err" >&2 || true
   exit 1
