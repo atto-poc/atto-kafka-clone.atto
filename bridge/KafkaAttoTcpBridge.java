@@ -291,11 +291,10 @@ public final class KafkaAttoTcpBridge {
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
             long next = guest.snapshot().size();
-            long resolved = switch (p.timestamp()) {
-                case -1 -> next; // latest
-                case -2 -> 0;    // earliest
-                default -> throw new KafkaWire.Malformed("timestamp lookup unsupported");
-            };
+            long resolved;
+            if (p.timestamp() == -1L) resolved = next;
+            else if (p.timestamp() == -2L) resolved = 0L;
+            else throw new KafkaWire.Malformed("timestamp lookup unsupported");
             return KafkaWire.responseFrame(request, KafkaResponses.listOffsetsV1(
                     TOPIC, PARTITION, (short) 0, -1, resolved));
         }
