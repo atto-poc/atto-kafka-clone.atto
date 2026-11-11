@@ -1,9 +1,14 @@
 name: Independent Rust Kafka record oracle
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: kafka-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   rust-record-oracle:
     name: Rust std-only CRC32C + magic-2 tests (HOST_ONLY)
@@ -12,12 +17,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Exact-source and toolchain witness
         shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          expected="${EXPECTED_SOURCE_SHA}"
+          actual="$(git rev-parse --verify HEAD)"
+          test "$actual" = "$expected"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "SOURCE_SHA=$actual"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
           echo "GOLDEN_FIXTURE_SHA=$(git hash-object fixtures/kafka_magic2_one_record.hex)"
           rustc --version
           cargo --version
