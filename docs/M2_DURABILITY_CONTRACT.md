@@ -9,19 +9,23 @@ NOT_IMPLEMENTED / NOT_EXECUTED. Do not equate Rust passing with Atto passing.
 The test oracle stores a partition in a trusted directory. Log segments are
 named by twenty-digit decimal actor-assigned base offsets. An entry is:
 
-- ATK2 magic: four bytes
+- ATK3 magic: four bytes
 - actor-supplied Kafka offset: u64 big endian
 - actor-supplied leader epoch: u64 big endian
 - magic-2 batch length: u32 big endian
+- header CRC32C of the preceding 24 header bytes: u32 big endian
 - envelope CRC32C: u32 big endian
 - Kafka magic-2 record batch, preserving binary values, keys and headers.
 
-Envelope CRC32C includes the first 24 header bytes and the complete batch.
+Header CRC32C authenticates the first 24 bytes before a length is used for
+incomplete-tail classification. Envelope CRC32C includes the first 28 header
+bytes and the complete batch. A corrupted length must never authorize
+truncation of an otherwise complete acknowledged record.
 The inner Kafka CRC32C and record layout are independently validated.
 
 An index file is a derived, 16-byte-per-entry (offset, byte position) cache,
 never an offset authority. Startup scans actual log contents, checks strictly
-contiguous offsets, monotonic epochs, both CRCs, quotas, file and segment
+contiguous offsets, monotonic epochs, the header, envelope, and Kafka CRCs, quotas, file and segment
 ordering, and atomically rebuilds indexes with directory fsync. The only
 automatic repair is physically INCOMPLETE final-segment header or payload.
 Full-length corrupted records, invalid length fields, gaps, non-final torn
