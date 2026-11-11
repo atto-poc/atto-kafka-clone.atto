@@ -59,3 +59,12 @@ that removes `mut` from an actor field and requires a static rejection.
 **Status:** patched guest source is not an EXECUTED_PASS until a *new* CI run
 verifies exactly those updated blobs. No broker/TCP evidence from the failed
 compiler canary. Keep the independent approval requirement on PR #9.
+
+## Executed pass after actor mutability and stdin typing repairs
+
+- [Private Java/GraalVM JUnit #43102868051](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43102868051): **9 executed steps**, 4/4 real compiler-and-Truffle-guest tests pass, including actor-owned mutable arrays, stdin IPC transcript, and compiler-negative tests. Kafka PR source head `b945400abaa039103176b33903eab12f26af51b7`.
+- [Private official Kafka client-to-Atto TCP #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428): **11 executed steps**, 4/4 real JUnit tests, then **128 records produced and consumed** through the real `.atto` actor, binary keys/values/headers byte-exact and offsets consecutive.
+- Compiler source: audited **362-file partial source mirror** based on `053b76b96ab65e560c21efbaa609fc8584e27868`, with Map TypeChecker/evaluator patches plus the exact `stdio.stdin.read_line(): Option<string>` hunk from Java compiler PR #2883 (combined TypeChecker Git blob `ec88d1ee9fe3111b5fa7a15b90c2fc450c921a85`). This is **not** full exact compiler Git head/tree identity and no Java Native Image or non-Java backend was executed.
+- No Java test-double guest was used for these real-guest runs. The Kafka host-only CI and its source-repository review status are separate.
+
+The previous failing carrier run remains important negative evidence; it is not overwritten by these later passed runs. The release still lacks durability, restart recovery, ISR/KRaft, consumer groups and security for public TCP binding.
