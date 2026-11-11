@@ -123,10 +123,12 @@ fn bounded_segments_memory_and_fetch() {
     for offset in 0..3 { log.append(offset, 0, &batch(offset), Ack::Write).unwrap(); }
     assert!(log.append(3, 0, &batch(3), Ack::Write).is_err());
     assert_eq!(log.next_offset(), 3);
-    assert_eq!(log.read_from(0, 2, 150).unwrap().len(), 2);
-    assert!(log.read_from(0, 4097, 150).is_err());
+    assert!(log.read_from(0, 2, 150).is_err(), "poisoned instance must fail closed");
     drop(log);
-    assert_eq!(Log::open(temp.log(), config).unwrap().next_offset(), 3);
+    let recovered = Log::open(temp.log(), config).unwrap();
+    assert_eq!(recovered.next_offset(), 3);
+    assert_eq!(recovered.read_from(0, 2, 150).unwrap().len(), 2);
+    assert!(recovered.read_from(0, 4097, 150).is_err());
 }
 #[test]
 fn unexpected_segment_change_and_corrupt_header_are_fatal() {
