@@ -17,7 +17,16 @@ mvn -q -f "$root/tests/official-client/pom.xml" \
   -DincludeScope=test dependency:build-classpath -Dmdep.outputFile="$tmp/deps.txt"
 deps="$(cat "$tmp/deps.txt")"
 mkdir -p "$tmp/classes"
-javac --release 21 -d "$tmp/classes" "$root"/bridge/*.java
+javac --release 21 -d "$tmp/classes" \
+  "$root/bridge/KafkaWire.java" \
+  "$root/bridge/KafkaRecords.java" \
+  "$root/bridge/KafkaRequests.java" \
+  "$root/bridge/KafkaResponses.java" \
+  "$root/bridge/KafkaProtocolProbe.java" \
+  "$root/bridge/KafkaWireTest.java" \
+  "$root/bridge/KafkaTcpProbeTest.java" \
+  "$root/bridge/KafkaAttoTcpBridge.java" \
+  "$root/bridge/KafkaBridgeHostTest.java"
 javac --release 21 -cp "$tmp/classes:$deps" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientContractTest.java"
 port="${1:-19092}"
