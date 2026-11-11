@@ -9,9 +9,9 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | Gate | Status |
 | --- | --- |
 | Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
-| Kafka TCP wire parser | NOT_EXECUTED until executable bridge tests |
+| Kafka wire parser + loopback ApiVersions probe | HOST_ONLY_EXECUTED_PASS: [run 43086430208](https://github.com/atto-poc/atto-kafka-clone.atto/actions/runs/43086430208), 75 assertions, 1,500 fuzz cases, v0/v3 socket |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
-| Official Kafka producer/consumer interoperability | NOT_EXECUTED |
+| Atto-backed single-partition TCP bridge | HOST_COMPILED; Atto IPC / official client integration NOT_EXECUTED |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
@@ -37,9 +37,23 @@ See `docs/ARCHITECTURE.md`, `docs/CONFORMANCE.md` and `docs/ROADMAP.md`.
 
 The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. This test is NOT_EXECUTED until receipts exist.
 
+## Experimental single-partition Atto-backed bridge
+
+`bash scripts/run-atto-kafka-loopback.sh /absolute/oreslang-source.java 19092`
+
+This **candidate** requires an already-built private Atto Java/GraalVM compiler checkout and a real, passing actor IPC preflight. The Java process handles only Kafka TCP frames/serialization; the Atto actor owns a single in-memory log for topic `events`, partition `0`. Supported protocol subset is ApiVersions 0-3, Metadata 0, Produce 3, Fetch 4 and ListOffsets 1; one record per uncompressed batch. Unsupported transactions, idempotent producers and compression fail closed. No restart persistence, consumer groups, replication, TLS, or public binding. See `docs/EPHEMERAL_TCP.md`.
+
+The host-only CI **does not** execute this broker against a real Atto compiler; compiler-backed actor and Kafka-client interoperability remain unproved. Do not present this adapter as a Kafka replacement or a durable server.
+
 ## Safety
 
 Development endpoints must bind `127.0.0.1` only. No public listener until TLS, authentication, authorization, quotas and failure handling are implemented and tested.
+
+## Verified evidence
+
+The latest observed host-only executed receipt is [run #43086430208](https://github.com/atto-poc/atto-kafka-clone.atto/actions/runs/43086430208) for exact head `7394f22ae769ceba159ded1ee0a7ae52ddd67c5a`, 8 nonzero job steps, `HOST_ONLY_KAFKA_WIRE_PASS assertions=75 fuzz_cases=1500`, and `HOST_ONLY_KAFKA_TCP_APIVERSIONS_PASS versions=0,3`. Atto actor and full broker: **NOT_EXECUTED**.
+
+Implementation and evidence issues: [actor compiler #2](https://github.com/atto-poc/atto-kafka-clone.atto/issues/2), [TCP producer/fetch #3](https://github.com/atto-poc/atto-kafka-clone.atto/issues/3), [durability #4](https://github.com/atto-poc/atto-kafka-clone.atto/issues/4), [groups #5](https://github.com/atto-poc/atto-kafka-clone.atto/issues/5), [KRaft/ISR #6](https://github.com/atto-poc/atto-kafka-clone.atto/issues/6), [security/transactions #7](https://github.com/atto-poc/atto-kafka-clone.atto/issues/7).
 
 ## References
 
