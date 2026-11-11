@@ -170,6 +170,27 @@ fn forged_index_cannot_change_offset_truth() {
     assert_eq!(recovered.next_offset(), 3);
     assert_eq!(fs::metadata(index).unwrap().len(), 3 * 16);
 }
+#[test]
+fn ten_thousand_host_only_disk_records_with_bounded_paging() {
+    let temp = Scratch::new();
+    {
+        let mut log = Log::open(temp.log(), Config::default()).unwrap();
+        for offset in 0..10_000 {
+            let ack = if offset == 9_999 { Ack::Fsync } else { Ack::Write };
+            log.append(offset, 2, &batch(offset), ack).unwrap();
+        }
+        assert_eq!(log.next_offset(), 10_000);
+    }
+    let recovered = Log::open(temp.log(), Config::default()).unwrap();
+    assert_eq!(recovered.next_offset(), 10_000);
+    for page in 0..5 {
+        let start = page * 2_000;
+        let fetched = recovered.read_from(start, 2_000, 138_000).unwrap();
+        assert_eq!(fetched.len(), 2_000);
+        assert_eq!(fetched.first().unwrap(), &batch(start));
+        assert_eq!(fetched.last().unwrap(), &batch(start + 1_999));
+    }
+}
 #[cfg(unix)]
 #[test]
 fn symlinks_are_not_valid_partition_directories_or_segments() {
