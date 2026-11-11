@@ -31,7 +31,7 @@ echo "COMPILER_EXACT_HEAD=$actual"
 echo "COMPILER_EXACT_TREE=$(git -C "$compiler" rev-parse 'HEAD^{tree}')"
 # Ensure target/classes and dependency classpath correspond to checked-out code.
 mvn -B -ntp -f "$compiler/pom.xml" '-P!native-thread-unix' \
-  -DskipTests compile dependency:build-classpath \
+  -DskipTests clean compile dependency:build-classpath \
   "-Dmdep.outputFile=$compiler/target/conformance-classpath.txt"
 if [[ ! -d "$compiler/target/classes" || ! -s "$compiler/target/conformance-classpath.txt" ]]; then
   echo "NOT_EXECUTED: fresh compiler build/classpath missing" >&2
