@@ -9,6 +9,7 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaWire.java" \
   "$root/bridge/KafkaRecords.java" \
   "$root/bridge/KafkaRequests.java" \
+  "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaProtocolProbe.java" \
   "$root/bridge/KafkaWireTest.java" \
   "$root/bridge/KafkaTcpProbeTest.java"

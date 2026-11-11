@@ -211,6 +211,67 @@ public final class KafkaWireTest {
         KafkaWire.putI32(offsets, 0); KafkaWire.putI64(offsets, -1);
         ok(KafkaRequests.listOffsetsV1(offsets.toByteArray()).partitions().size() == 1, "ListOffsets v1");
 
+        KafkaWire.Cursor metadataResponse = new KafkaWire.Cursor(
+                KafkaResponses.metadataV0("events", 0, "127.0.0.1", 9092, 1));
+        ok(metadataResponse.i32() == 1, "Metadata response broker count");
+        ok(metadataResponse.i32() == 1, "Metadata response broker id");
+        ok("127.0.0.1".equals(metadataResponse.legacyString(false, 128)), "Metadata host");
+        ok(metadataResponse.i32() == 9092, "Metadata port");
+        ok(metadataResponse.i32() == 1 && metadataResponse.i16() == 0,
+                "Metadata topic count/error");
+        ok("events".equals(metadataResponse.legacyString(false, 249)), "Metadata topic name");
+        ok(metadataResponse.i32() == 1 && metadataResponse.i16() == 0,
+                "Metadata partition count/error");
+        ok(metadataResponse.i32() == 0 && metadataResponse.i32() == 1,
+                "Metadata partition/leader");
+        ok(metadataResponse.i32() == 1 && metadataResponse.i32() == 1,
+                "Metadata replica");
+        ok(metadataResponse.i32() == 1 && metadataResponse.i32() == 1,
+                "Metadata ISR");
+        metadataResponse.atEnd();
+
+        KafkaWire.Cursor produceResponse = new KafkaWire.Cursor(
+                KafkaResponses.produceV3("events", 0, (short) 0, 10, -1));
+        ok(produceResponse.i32() == 1
+                && "events".equals(produceResponse.legacyString(false, 249)), "Produce response topic");
+        ok(produceResponse.i32() == 1 && produceResponse.i32() == 0
+                && produceResponse.i16() == 0, "Produce response partition/error");
+        ok(produceResponse.i64() == 10 && produceResponse.i64() == -1
+                && produceResponse.i32() == 0, "Produce response offset/time/throttle");
+        produceResponse.atEnd();
+        bad(() -> KafkaResponses.produceV3("events", 0, (short) 0, -1, -1),
+                "no fabricated successful Produce offset");
+
+        KafkaWire.Cursor fetchResponse = new KafkaWire.Cursor(
+                KafkaResponses.fetchV4("events", 0, (short) 0, 11, 11,
+                        java.util.List.of(), batch));
+        ok(fetchResponse.i32() == 0 && fetchResponse.i32() == 1,
+                "Fetch response throttle/topic count");
+        ok("events".equals(fetchResponse.legacyString(false, 249)),
+                "Fetch response topic");
+        ok(fetchResponse.i32() == 1 && fetchResponse.i32() == 0
+                && fetchResponse.i16() == 0, "Fetch response partition/error");
+        ok(fetchResponse.i64() == 11 && fetchResponse.i64() == 11,
+                "Fetch high watermark and stable offset");
+        ok(fetchResponse.i32() == 0, "Fetch aborted array");
+        ok(Arrays.equals(fetchResponse.nullableBytes(KafkaWire.MAX_FRAME), batch),
+                "Fetch records byte-identical");
+        fetchResponse.atEnd();
+        bad(() -> KafkaResponses.fetchV4("events", 0, (short) 0, 2, 3,
+                        java.util.List.of(), null),
+                "LSO cannot exceed high watermark");
+
+        KafkaWire.Cursor offsetResponse = new KafkaWire.Cursor(
+                KafkaResponses.listOffsetsV1("events", 0, (short) 0, -1, 11));
+        ok(offsetResponse.i32() == 1
+                && "events".equals(offsetResponse.legacyString(false, 249)),
+                "ListOffsets response topic");
+        ok(offsetResponse.i32() == 1 && offsetResponse.i32() == 0
+                && offsetResponse.i16() == 0, "ListOffsets response partition");
+        ok(offsetResponse.i64() == -1 && offsetResponse.i64() == 11,
+                "ListOffsets timestamp/offset");
+        offsetResponse.atEnd();
+
         Random random = new Random(77);
         for (int i = 0; i < 1500; i++) {
             byte[] junk = new byte[random.nextInt(150)];
