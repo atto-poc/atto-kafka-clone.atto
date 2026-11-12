@@ -214,7 +214,7 @@ public final class KafkaAttoTcpBridge {
 
         // A window never carries the entire log across IPC; only the actor
         // selects the cursor and returns individual immutable batch payloads.
-        record Window(long highWatermark, List<byte[]> batches) { }
+        record Window(long highWatermark, List<byte[]> batches, boolean outOfRange) { }
 
         private long readHighWatermark() throws IOException {
             write("HIGH_WATERMARK");
@@ -254,8 +254,10 @@ public final class KafkaAttoTcpBridge {
                 throw new IOException("fetch window size out of bounds");
             return execute(() -> {
                 long high = readHighWatermark();
+                // Client offset errors must disconnect ONLY that client;
+                // never poison the globally shared guest/IPC executor.
                 if (startOffset < 0 || startOffset > high)
-                    throw new KafkaWire.Malformed("fetch offset out of range");
+                    return new Window(high, List.of(), true);
                 seekActor(startOffset); // actor-owned cursor, not host index/map
                 ArrayList<byte[]> records = new ArrayList<>();
                 int used = 0;
@@ -290,7 +292,7 @@ public final class KafkaAttoTcpBridge {
                     records.add(record);
                     used += record.length;
                 }
-                return new Window(high, List.copyOf(records));
+                return new Window(high, List.copyOf(records), false);
             }, IPC_TIMEOUT_MS);
         }
 
@@ -390,6 +392,8 @@ public final class KafkaAttoTcpBridge {
                     Math.min(p.maxBytes(), fetch.maxBytes()));
             if (requested <= 0) throw new KafkaWire.Malformed("invalid fetch byte cap");
             Guest.Window window = guest.fetchWindow(p.offset(), requested);
+            if (window.outOfRange())
+                throw new KafkaWire.Malformed("fetch offset out of range");
             long highWatermark = window.highWatermark();
             ByteArrayOutputStream batches = new ByteArrayOutputStream();
             for (byte[] record : window.batches()) {
