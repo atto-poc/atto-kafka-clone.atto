@@ -118,7 +118,8 @@ echo "ATTO_KAFKA_STALE_COMMIT_REAL_GUEST=EXECUTED_PASS"
 # M6: actual compiled Atto actor must reject a pending COMMIT with the
 # CORRECT generation/token after a trusted actor revocation. Also verify
 # a following APPEND (two-line protocol) cannot mutate actor state.
-if ! java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
+if ! timeout --signal=TERM --kill-after=5s 60s \
+      java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
       < "$root/guest/kafka_partition_durable_revoked_commit.input" \
       > "$tmp/revoked.out" 2> "$tmp/revoked.err"; then
   echo "ATTO_KAFKA_M6_ACTOR_REVOCATION=FAIL" >&2
