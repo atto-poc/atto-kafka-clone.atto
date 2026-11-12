@@ -336,8 +336,7 @@ public final class KafkaAttoTcpBridge {
                             remaining -= unit;
                         }
                     }
-                    write("BIND");
-                    write(disk.authority());
+                    writePair("BIND", disk.authority());
                     if (!"BOUND".equals(line())) throw new IOException("Atto actor activation binding rejected");
                     write("SEAL");
                     if (!"SEALED".equals(line())) throw new IOException("actor seal rejected");
@@ -374,6 +373,16 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
 
+        /** Both actor IPC lines are one pipe flush; the actor still sees two messages. */
+        private void writePair(String first, String second) throws IOException {
+            if (first.indexOf('\r') >= 0 || first.indexOf('\n') >= 0
+                    || second.indexOf('\r') >= 0 || second.indexOf('\n') >= 0)
+                throw new IOException("invalid IPC value");
+            out.write(first); out.write('\n');
+            out.write(second); out.write('\n');
+            out.flush();
+        }
+
         private <T> T execute(Callable<T> action, long timeout) throws IOException {
             if (closed.get() || !process.isAlive()) throw new IOException("Atto guest not available");
             Future<T> future = ordered.submit(action);
@@ -398,8 +407,7 @@ public final class KafkaAttoTcpBridge {
                 if ((disk == null && admittedBytes > MAX_LOG_BYTES - batch.length)
                         || expectedNextOffset >= (disk == null ? MAX_RECORDS : 100_000))
                     throw new IOException("Atto append quota exceeded");
-                write("APPEND");
-                write(HEX.formatHex(batch));
+                writePair("APPEND", HEX.formatHex(batch));
                 String offsetLine = line();
                 String ack = line();
                 if (!offsetLine.matches("(0|[1-9][0-9]{0,17})"))
@@ -420,8 +428,7 @@ public final class KafkaAttoTcpBridge {
                             throw new IOException("activation cancelled before actor COMMIT");
                         if (ticket == null) {
                             // Explicit legacy host-only double, no runtime ticket.
-                            write("COMMIT");
-                            write(disk.authority());
+                            writePair("COMMIT", disk.authority());
                         } else {
                             boolean enqueued = ticket.enqueueCommit(
                                     () -> commitPublisher.execute(() -> {
@@ -431,8 +438,7 @@ public final class KafkaAttoTcpBridge {
                                     boolean dispatched = ticket.dispatchIfCurrent(() -> {
                                         if (closed.get()) return;
                                         try {
-                                            write("COMMIT");
-                                            write(disk.authority());
+                                            writePair("COMMIT", disk.authority());
                                         } catch (IOException failure) {
                                             throw new java.io.UncheckedIOException(failure);
                                         }
@@ -482,6 +488,7 @@ public final class KafkaAttoTcpBridge {
                         || maxBytes < 0 || maxBytes > MAX_LOG_BYTES)
                     throw new IOException("invalid authorized disk range");
                 int count = (int) Math.min(128L, highWatermark - from);
+                if (count == 0 || maxBytes == 0) return List.of();
                 return disk.readRange(from, count, Math.min(MAX_RANGE_BYTES, maxBytes));
             }, IPC_TIMEOUT_MS);
         }
