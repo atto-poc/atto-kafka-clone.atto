@@ -490,7 +490,10 @@ public final class KafkaAttoTcpBridge {
         try (Disk disk = durable ? new Disk(args[3], args[2]) : null;
              Guest guest = new Guest(command, disk);
              ServerSocket listener = new ServerSocket()) {
-            listener.setReuseAddress(false);
+            // SO_REUSEADDR permits an immediate loopback restart after SIGKILL
+            // and lingering TIME_WAIT sockets. It is not SO_REUSEPORT; the
+            // Rust writer lock still rejects competing partition ownership.
+            listener.setReuseAddress(durable);
             listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), MAX_CLIENTS);
             Semaphore clients = new Semaphore(MAX_CLIENTS);
             ThreadPoolExecutor pool = new ThreadPoolExecutor(MAX_CLIENTS, MAX_CLIENTS,
