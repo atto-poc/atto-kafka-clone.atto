@@ -66,11 +66,18 @@ fn setup(args: &[String]) -> io::Result<(Log, File, EpochLedger)> {
     let lock = OpenOptions::new().read(true).write(true).create(true).open(lock_path)?;
     if !lock.metadata()?.is_file() { return Err(invalid("unsafe writer lock")); }
     lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "partition writer already active"))?;
+    // Inspect BEFORE Log::open creates fresh .acked metadata. A directory
+    // that already has partition files cannot silently reset its supervisor
+    // epoch if .supervisor_epoch was removed after a zero-write activation.
+    let was_initialized = if root.exists() {
+        fs::read_dir(&root)?.next().transpose()?.is_some()
+    } else { false };
     let cfg = Config { max_batch_bytes: 65536, max_segment_bytes: 1048576,
         max_total_bytes: MAX_TOTAL, max_segments: 128 };
     let log = Log::open(&root, cfg)?;
     if log.next_offset() > 100_000 { return Err(invalid("recovery actor offset limit")); }
-    let supervisor = EpochLedger::open(&root, log.epoch(), log.next_offset() > 0)?;
+    let supervisor = EpochLedger::open(&root, log.epoch(),
+        was_initialized || log.next_offset() > 0)?;
     Ok((log, lock, supervisor))
 }
 fn bounded_command<R: BufRead>(input: &mut R, result: &mut String) -> io::Result<usize> {
