@@ -44,21 +44,37 @@ public final class PartitionDiskLog implements AutoCloseable {
         void accept(long offset, byte[] kafkaBatch) throws IOException;
     }
 
+    // Package-private, constructor-injected hooks are visible ONLY to the
+    // Java test harness. No CLI flags, environment variables, or system
+    // properties can enable fault injection in the production bridge.
+    enum FaultPoint {
+        AFTER_PREPARE, BEFORE_WRITE, AFTER_HEADER_WRITE, AFTER_PAYLOAD_WRITE,
+        AFTER_FSYNC, BEFORE_COMMIT, AFTER_COMMIT
+    }
+    @FunctionalInterface interface FailureHook {
+        void at(FaultPoint point) throws IOException;
+    }
+    private static final FailureHook NO_FAULTS = point -> { };
+
     private final Path dir;
     private final int segmentLimit;
     private final FileChannel leaseFile;
     private final FileLock lease;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final FailureHook faultHook;
+    private boolean poisoned;
     private FileChannel writer;
     private long writerSize;
     private long nextOffset;
     private long totalPayloadBytes;
 
-    private PartitionDiskLog(Path dir, int segmentLimit, FileChannel leaseFile, FileLock lease) {
+    private PartitionDiskLog(Path dir, int segmentLimit, FileChannel leaseFile, FileLock lease,
+                             FailureHook faultHook) {
         this.dir = dir;
         this.segmentLimit = segmentLimit;
         this.leaseFile = leaseFile;
         this.lease = lease;
+        this.faultHook = faultHook;
     }
 
     public static PartitionDiskLog open(Path dir) throws IOException {
@@ -67,6 +83,13 @@ public final class PartitionDiskLog implements AutoCloseable {
 
     // Smaller segments allow deterministic rotation tests without megabytes of fsyncs.
     static PartitionDiskLog open(Path requested, int segmentLimit) throws IOException {
+        return open(requested, segmentLimit, NO_FAULTS);
+    }
+
+    // Package-private test injection. Normal bridge open(dir) has NO hook.
+    static PartitionDiskLog open(Path requested, int segmentLimit, FailureHook hook)
+            throws IOException {
+        if (hook == null) throw new IOException("missing fault hook");
         if (segmentLimit < 128 || segmentLimit > 32 * 1024 * 1024)
             throw new IOException("invalid segment rotation limit");
         Path dir = requested.toAbsolutePath().normalize();
@@ -93,7 +116,7 @@ public final class PartitionDiskLog implements AutoCloseable {
             }
             if (lock == null) throw new IOException("partition lease already owned");
             syncDirectory(dir);
-            PartitionDiskLog opened = new PartitionDiskLog(dir, segmentLimit, channel, lock);
+            PartitionDiskLog opened = new PartitionDiskLog(dir, segmentLimit, channel, lock, hook);
             try {
                 opened.scan(null);
                 opened.openTail();
@@ -256,6 +279,12 @@ public final class PartitionDiskLog implements AutoCloseable {
 
     private void requireOpen() throws IOException {
         if (closed.get()) throw new IOException("disk lease closed");
+        if (poisoned) throw new IOException("failed append: disk lease poisoned until restart");
+    }
+
+    void testFault(FaultPoint point) throws IOException {
+        requireOpen();
+        faultHook.at(point);
     }
 
     /**
@@ -281,14 +310,28 @@ public final class PartitionDiskLog implements AutoCloseable {
             syncDirectory(dir);
             writerSize = 0;
         }
-        ByteBuffer entry = ByteBuffer.allocate(entrySize).order(ByteOrder.BIG_ENDIAN);
-        entry.putInt(MAGIC).putLong(actorOffset).putInt(batch.length).putInt(crc(actorOffset, batch));
-        entry.put(batch).flip();
-        fullyWrite(writer, entry);
-        writer.force(true); // strict fsync-every-append policy, BEFORE Atto COMMIT
-        writerSize += entrySize;
-        totalPayloadBytes += batch.length;
-        nextOffset++;
+        // The following physical fault boundaries distinguish no-write,
+        // torn-header, complete-but-not-fsynced, and fsynced-but-not-ACKed.
+        // A failure poisons this process's lease: the only safe next step is
+        // fail-closed shutdown and full scan/replay on a new actor generation.
+        try {
+            faultHook.at(FaultPoint.BEFORE_WRITE);
+            ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.BIG_ENDIAN);
+            header.putInt(MAGIC).putLong(actorOffset).putInt(batch.length)
+                    .putInt(crc(actorOffset, batch)).flip();
+            fullyWrite(writer, header);
+            faultHook.at(FaultPoint.AFTER_HEADER_WRITE);
+            fullyWrite(writer, ByteBuffer.wrap(batch));
+            faultHook.at(FaultPoint.AFTER_PAYLOAD_WRITE);
+            writer.force(true); // strict fsync-every-append, BEFORE actor COMMIT
+            faultHook.at(FaultPoint.AFTER_FSYNC);
+            writerSize += entrySize;
+            totalPayloadBytes += batch.length;
+            nextOffset++;
+        } catch (IOException | RuntimeException failed) {
+            poisoned = true;
+            throw failed;
+        }
     }
 
     @Override public synchronized void close() throws IOException {

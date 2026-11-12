@@ -53,7 +53,9 @@ public final class KafkaAttoTcpBridge {
 
     private KafkaAttoTcpBridge() { }
 
-    private static final class Guest implements AutoCloseable {
+    // Package-private solely for the executable fault-injection harness.
+    // Public TCP entrypoint always constructs Guest with NO fault hook.
+    static final class Guest implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
@@ -67,6 +69,11 @@ public final class KafkaAttoTcpBridge {
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
         Guest(List<String> command, Path durableDir) throws Exception {
+            this(command, durableDir, point -> { });
+        }
+
+        Guest(List<String> command, Path durableDir, PartitionDiskLog.FailureHook hook)
+                throws Exception {
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -103,7 +110,8 @@ public final class KafkaAttoTcpBridge {
                 if (!"READY".equals(ready) || !process.isAlive())
                     throw new IOException("Atto actor guest failed startup");
                 if (durableDir != null) {
-                    disk = PartitionDiskLog.open(durableDir);
+                    disk = PartitionDiskLog.open(durableDir,
+                            PartitionDiskLog.DEFAULT_SEGMENT_BYTES, hook);
                     // Fail if actor cannot disable bypass of the fsync barrier.
                     // Mode pin precedes any recovery or Produce.
                     execute(() -> {
@@ -185,6 +193,10 @@ public final class KafkaAttoTcpBridge {
                 if (offset != expectedNextOffset)
                     throw new IOException("Atto actor offset discontinuity: fail closed");
                 if (disk != null) {
+                    // After actor has acknowledged PREPARE but before any disk
+                    // side effect, a crash may discard the staged (uncommitted)
+                    // actor batch and must not create an ACK.
+                    disk.testFault(PartitionDiskLog.FaultPoint.AFTER_PREPARE);
                     // Disk I/O occurs AFTER actor PREPARE returns, never within an
                     // actor critical method. Only COMMIT makes it fetch-visible.
                     // Actual blocking append + fsync runs on the dedicated
@@ -202,9 +214,14 @@ public final class KafkaAttoTcpBridge {
                     } catch (ExecutionException | TimeoutException failed) {
                         throw new IOException("disk fsync failed/expired, no ACK", failed);
                     }
+                    // On success the disk task completed physical force(true).
+                    // An injected failure now must be replayed on next startup,
+                    // even if the client never received an ACK.
+                    disk.testFault(PartitionDiskLog.FaultPoint.BEFORE_COMMIT);
                     write("COMMIT");
                     if (!"APPENDED".equals(line()))
                         throw new IOException("Atto actor did not commit durable record");
+                    disk.testFault(PartitionDiskLog.FaultPoint.AFTER_COMMIT);
                 }
                 expectedNextOffset++; // verifier only; no host offset allocation
                 admittedBytes += batch.length; // host quota meter only, NOT offset authority
