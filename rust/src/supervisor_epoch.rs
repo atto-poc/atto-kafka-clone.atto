@@ -27,7 +27,7 @@ pub struct EpochLedger {
     poisoned: bool,
 }
 impl EpochLedger {
-    pub fn open(root: &Path, log_epoch: u64, has_records: bool) -> io::Result<Self> {
+    pub fn open(root: &Path, log_epoch: u64, has_existing_partition_metadata: bool) -> io::Result<Self> {
         let path = root.join(NAME);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -36,8 +36,8 @@ impl EpochLedger {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if has_records {
-                    return Err(invalid("legacy partition requires offline supervisor-epoch migration"));
+                if has_existing_partition_metadata {
+                    return Err(invalid("initialized partition requires offline supervisor-epoch migration"));
                 }
                 let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
                 // A CRC-protected generation-zero anchor distinguishes an
