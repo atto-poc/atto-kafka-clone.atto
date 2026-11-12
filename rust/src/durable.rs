@@ -63,7 +63,7 @@ impl Config {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Receipt { pub offset: u64, pub epoch: u64, pub fsynced: bool }
 #[derive(Debug)]
-struct Segment { base: u64, end: u64, bytes: u64 }
+struct Segment { base: u64, end: u64, bytes: u64, positions: Vec<u64> }
 #[derive(Debug)]
 pub struct Log {
     root: PathBuf, config: Config, segments: Vec<Segment>,
@@ -129,6 +129,7 @@ impl Log {
         if size > self.config.max_segment_bytes { return Err(bad("segment quota")); }
         let mut cursor = 0u64;
         let mut index = Vec::new();
+        let mut positions = Vec::new();
         while cursor < size {
             if size - cursor < HEADER as u64 {
                 if !last { return Err(bad("torn non-final header")); }
@@ -153,6 +154,7 @@ impl Log {
             self.epoch = validate(&head, &bytes, self.next, self.epoch)?;
             index.extend_from_slice(&self.next.to_be_bytes());
             index.extend_from_slice(&cursor.to_be_bytes());
+            positions.push(cursor); // built only from CRC-verified sequential entries
             self.next = self.next.checked_add(1).ok_or_else(|| bad("offset overflow"))?;
             cursor = end;
         }
@@ -160,7 +162,7 @@ impl Log {
         if self.bytes > self.config.max_total_bytes { return Err(bad("total byte quota")); }
         self.rebuild_index(base, &index)?;
         if !last && size == 0 { return Err(bad("empty non-final segment")); }
-        self.segments.push(Segment { base, end: self.next, bytes: size });
+        self.segments.push(Segment { base, end: self.next, bytes: size, positions });
         Ok(())
     }
     fn rotate(&mut self) -> io::Result<()> {
@@ -171,7 +173,7 @@ impl Log {
         let idx = OpenOptions::new().create_new(true).write(true).open(self.path(base, "index"))?;
         idx.sync_all()?;
         fsync_dir(&self.root)?;
-        self.segments.push(Segment { base, end: base, bytes: 0 });
+        self.segments.push(Segment { base, end: base, bytes: 0, positions: Vec::new() });
         Ok(())
     }
     pub fn next_offset(&self) -> u64 { self.next }
@@ -221,10 +223,14 @@ impl Log {
         })();
         if let Err(err) = operation { self.poisoned = true; return Err(err); }
         let seg = self.segments.last_mut().ok_or_else(|| bad("missing segment"))?;
+        seg.positions.push(seg.bytes);
         seg.bytes += size; seg.end += 1;
         self.bytes += size; self.next += 1; self.epoch = epoch;
         Ok(Receipt { offset, epoch, fsynced: ack == Ack::Fsync })
     }
+    /// Range fetch uses in-memory positions created only by CRC-validated
+    /// recovery or successful append, not an untrusted on-disk index.
+    /// Memory cost is at most 8 bytes per admitted record.
     pub fn read_from(&self, offset: u64, max_records: usize, max_bytes: usize)
         -> io::Result<Vec<Vec<u8>>> {
         if self.poisoned { return Err(fence("poisoned")); }
@@ -235,29 +241,33 @@ impl Log {
         let mut used = 0usize;
         for seg in &self.segments {
             if seg.end <= offset || result.len() == max_records { continue; }
+            let first = offset.max(seg.base);
             let path = self.path(seg.base, "log");
             checked_file(&path)?;
             let mut file = File::open(path)?;
             if file.metadata()?.len() != seg.bytes { return Err(bad("segment changed during read")); }
-            let mut pos = 0;
-            let mut expected = seg.base;
-            let mut epoch = 0;
-            while pos < seg.bytes && result.len() < max_records {
+            let mut expected = first;
+            while expected < seg.end && result.len() < max_records {
+                let slot = (expected - seg.base) as usize;
+                let pos = *seg.positions.get(slot).ok_or_else(|| bad("missing verified position"))?;
+                file.seek(SeekFrom::Start(pos))?;
                 let mut head = [0u8; HEADER];
                 file.read_exact(&mut head)?;
                 let header_crc = u32::from_be_bytes(head[24..28].try_into().unwrap());
                 if header_crc != crc32c(&head[..24]) { return Err(bad("fetch header CRC32C")); }
                 let n = u32::from_be_bytes(head[20..24].try_into().unwrap()) as usize;
                 if n < 61 || n > self.config.max_batch_bytes
-                    || pos + HEADER as u64 + n as u64 > seg.bytes { return Err(bad("fetch frame length")); }
+                    || pos.checked_add(HEADER as u64 + n as u64)
+                        .is_none_or(|end| end > seg.bytes) {
+                    return Err(bad("fetch frame length"));
+                }
+                if used.checked_add(n).is_none_or(|total| total > max_bytes) {
+                    return Ok(result);
+                }
                 let mut batch = vec![0; n];
                 file.read_exact(&mut batch)?;
-                epoch = validate(&head, &batch, expected, epoch)?;
-                if expected >= offset {
-                    if used.checked_add(n).is_none_or(|total| total > max_bytes) { return Ok(result); }
-                    used += n; result.push(batch);
-                }
-                pos += HEADER as u64 + n as u64;
+                validate(&head, &batch, expected, 0)?;
+                used += n; result.push(batch);
                 expected += 1;
             }
         }
