@@ -70,6 +70,22 @@ impl Server {
         self.input.flush().unwrap();
         self.line()
     }
+    fn read_range(&mut self, from: u64, count: usize, budget: usize) -> Vec<String> {
+        writeln!(self.input, "READ_RANGE {} {from} {count} {budget}", self.token).unwrap();
+        self.input.flush().unwrap();
+        let head = self.line();
+        let actual: usize = head.strip_prefix(&format!("RANGE {} ", self.token))
+            .expect("fenced range header").parse().unwrap();
+        assert!(actual <= count);
+        let mut batches = Vec::new();
+        for _ in 0..actual {
+            let line = self.line();
+            batches.push(line.strip_prefix(&format!("BATCH {} ", self.token))
+                .expect("fenced batch").to_owned());
+        }
+        assert_eq!(self.line(), format!("END_RANGE {}", self.token));
+        batches
+    }
     fn command(&mut self, text: &str) -> String {
         let transformed = if let Some(rest) = text.strip_prefix("APPEND ") {
             let parts: Vec<&str> = rest.splitn(3, ' ').collect();
@@ -393,4 +409,45 @@ fn malformed_request_never_yields_synced_receipt() {
     assert_eq!(child.line(), "RECOVERED 0 0");
     assert_eq!(child.command("APPEND 0 0 invalidhex"), "");
     assert!(!child.child.wait().unwrap().success());
+}
+
+#[test]
+fn fenced_range_matches_individual_records_and_budget_across_restart() {
+    let scratch = Scratch::new();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "RECOVERED 0 0");
+    for offset in 0..8 {
+        assert_eq!(server.command(&format!("APPEND {offset} 0 {}", hex(offset))),
+            format!("SYNCED {offset}"));
+    }
+    let one_size = hex(0).len() / 2;
+    let expected: Vec<String> = (0..8).map(hex).collect();
+    assert_eq!(server.read_range(0, 8, one_size * 8), expected);
+    assert_eq!(server.read_range(2, 3, one_size * 3), expected[2..5]);
+    assert_eq!(server.read_range(2, 8, one_size * 2), expected[2..4]);
+    assert!(server.read_range(0, 8, one_size - 1).is_empty());
+    assert!(server.read_range(8, 8, one_size * 8).is_empty());
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    drop(server);
+    let mut resumed = Server::start(&scratch.log());
+    assert_eq!(resumed.line(), "RECOVERED 8 1");
+    assert_eq!(resumed.read_range(0, 8, one_size * 8), expected);
+}
+
+#[test]
+fn stale_or_oversized_range_is_rejected_before_records_escape() {
+    let scratch = Scratch::new();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "RECOVERED 0 0");
+    assert_eq!(server.raw_command(&format!(
+        "READ_RANGE {} 0 129 65536", server.token)), "");
+    assert!(!server.child.wait().unwrap().success());
+    drop(server);
+
+    let mut fresh = Server::start(&scratch.log());
+    assert_eq!(fresh.line(), "RECOVERED 0 0");
+    assert_eq!(fresh.raw_command(
+        "READ_RANGE ffffffffffffffffffffffffffffffff 0 1 65536"), "");
+    assert!(!fresh.child.wait().unwrap().success());
 }
