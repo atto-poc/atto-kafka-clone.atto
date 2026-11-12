@@ -38,6 +38,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class KafkaAttoTcpBridge {
     private static final int MAX_CLIENTS = 16;
+    // Kafka metadata + ApiVersions + 10k+ sequential Produce can share one
+    // TCP connection. A 10k request limit severed that legitimate connection.
+    // Retain a finite cap, independent of actor record quotas.
+    private static final int MAX_CONNECTION_FRAMES = 200_000;
     private static final int MAX_GUEST_BATCH = 64 * 1024;
     private static final int MAX_LOG_BYTES = 8 * 1024 * 1024;
     private static final int MAX_RECORDS = 4096;
@@ -492,7 +496,7 @@ public final class KafkaAttoTcpBridge {
     private static void serveClient(Socket socket, Guest guest, int port) {
         try (Socket client = socket) {
             client.setSoTimeout(8_000);
-            for (int n = 0; n < 10_000; n++) {
+            for (int n = 0; n < MAX_CONNECTION_FRAMES; n++) {
                 byte[] frame = KafkaWire.readFrame(client.getInputStream());
                 if (frame == null) return;
                 byte[] response = handle(KafkaWire.decodeRequest(frame), guest, port);
