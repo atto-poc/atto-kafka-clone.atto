@@ -66,6 +66,8 @@ public final class KafkaAtk3FaultBoundaryTest {
 
         KafkaAttoTcpBridge.Disk disk = new KafkaAttoTcpBridge.Disk(
                 diskBinary, dir.toAbsolutePath().toString(), nativeFault);
+        long oldEpoch = disk.epoch();
+        check(oldEpoch > 0, "new supervisor activation epoch");
         try (KafkaAttoTcpBridge.Guest guest = new KafkaAttoTcpBridge.Guest(
                 command, disk, point -> {
                     if (point == target) {
@@ -105,6 +107,8 @@ public final class KafkaAtk3FaultBoundaryTest {
                     diskBinary, dir.toAbsolutePath().toString());
              KafkaAttoTcpBridge.Guest fresh = new KafkaAttoTcpBridge.Guest(
                     command, recoveredDisk)) {
+            check(recoveredDisk.epoch() == oldEpoch + 1,
+                    "new actor activation must advance durable epoch after " + name);
             check(fresh.watermark() == expected,
                     "Atto restored physical committed high watermark for " + name);
             List<byte[]> restored = fresh.range(0, 4096, expected);
@@ -130,10 +134,12 @@ public final class KafkaAtk3FaultBoundaryTest {
                 second.close();
             }, "exclusive Rust OS writer lease");
             check(owner.next() == 0, "first owner remains valid");
+            check(owner.epoch() == 1, "first supervisor activation starts at epoch 1");
         }
         try (KafkaAttoTcpBridge.Disk next = new KafkaAttoTcpBridge.Disk(
                 diskBinary, dir.toAbsolutePath().toString())) {
             check(next.next() == 0, "lease released after process quiescence");
+            check(next.epoch() == 2, "new supervisor advances durable epoch after lease release");
         }
         System.out.println("ATK3_EXCLUSIVE_WRITER_LEASE=PASS");
     }
