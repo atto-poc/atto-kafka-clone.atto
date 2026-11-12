@@ -21,7 +21,7 @@ if ((10#$port < 1 || 10#$port > 65535 || 10#$first < 1 || 10#$first > 10000 ||
     10#$second < 1 || 10#$second > 10000 || 10#$first + 10#$second > 100000)); then
   echo "invalid port or record count" >&2; exit 64
 fi
-for tool in git cargo rustc mvn javac java cmp grep; do
+for tool in git cargo rustc mvn javac java cmp grep timeout; do
   command -v "$tool" >/dev/null || { echo "NOT_EXECUTED: missing $tool" >&2; exit 69; }
 done
 if [[ ! "$ATTO_COMPILER_EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]] ||
