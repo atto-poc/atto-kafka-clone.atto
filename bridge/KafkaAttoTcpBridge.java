@@ -52,19 +52,29 @@ public final class KafkaAttoTcpBridge {
 
     private KafkaAttoTcpBridge() { }
 
+    /** Runtime-owned (trusted-host) generation ticket boundary. */
+    interface SupervisorHooks extends AutoCloseable {
+        void bind(Disk disk) throws IOException;
+        CommitGuard beginIo();
+        @Override void close();
+    }
+    /** Synchronous authority check; callback may only enqueue, never block. */
+    interface CommitGuard { boolean enqueueCommit(Runnable enqueueOnly); }
+
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
-    private static final class Disk implements AutoCloseable {
+    static final class Disk implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private final String activationToken;
-        private final long generation;
+        private String activationToken;
+        private long generation;
+        private long previousLogEpoch;
         private long next;
         Disk(String binary, String directory) throws IOException {
-            byte[] tokenBytes = new byte[16];
-            new java.security.SecureRandom().nextBytes(tokenBytes);
-            activationToken = HEX.formatHex(tokenBytes);
+            this(binary, directory, false);
+        }
+        Disk(String binary, String directory, boolean runtimeManaged) throws IOException {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             process = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -76,18 +86,16 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("invalid Rust recovery receipt");
                 String[] parts = greeting.split(" ");
                 next = Long.parseLong(parts[1]);
-                long previousLogEpoch = Long.parseLong(parts[2]);
+                previousLogEpoch = Long.parseLong(parts[2]);
                 if (next > 100_000 || previousLogEpoch < 0)
                     throw new IOException("recovered offset or epoch unsupported");
-                write("FENCE " + activationToken);
-                String admitted = line();
-                String prefix = "FENCED " + activationToken + " ";
-                if (!admitted.startsWith(prefix) ||
-                        !admitted.substring(prefix.length()).matches("[1-9][0-9]{0,17}"))
-                    throw new IOException("Rust failed to bind persisted supervisor generation");
-                generation = Long.parseLong(admitted.substring(prefix.length()));
-                if (generation <= previousLogEpoch)
-                    throw new IOException("supervisor generation rolled back");
+                if (!runtimeManaged) {
+                    byte[] tokenBytes = new byte[16];
+                    new java.security.SecureRandom().nextBytes(tokenBytes);
+                    String legacyToken = HEX.formatHex(tokenBytes);
+                    write("FENCE " + legacyToken);
+                    acceptFence(legacyToken, line());
+                }
                 if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
             } catch (Exception error) {
                 close(); throw new IOException("durable storage bootstrap rejected", error);
@@ -110,7 +118,45 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
         synchronized long next() { return next; }
-        String authority() { return activationToken + ":" + generation; }
+        synchronized long currentGeneration() {
+            if (activationToken != null || closed.get())
+                throw new IllegalStateException("already fenced or closed");
+            try {
+                write("EPOCH");
+                String result = line();
+                if (!result.matches("EPOCH (0|[1-9][0-9]{0,17})"))
+                    throw new IOException("noncanonical storage epoch receipt");
+                return Long.parseLong(result.substring(6));
+            } catch (IOException error) { close(); throw new IllegalStateException(error); }
+        }
+        synchronized long fence(String token, long expectedPrevious) {
+            if (activationToken != null || closed.get() || token == null ||
+                    !token.matches("[0-9a-f]{32}"))
+                throw new SecurityException("invalid or already bound runtime activation");
+            try {
+                write("FENCE " + token + " " + expectedPrevious);
+                acceptFence(token, line());
+                if (generation != expectedPrevious + 1)
+                    throw new IOException("storage generation compare mismatch");
+                return generation;
+            } catch (IOException error) { close(); throw new IllegalStateException(error); }
+        }
+        private void acceptFence(String token, String admitted) throws IOException {
+            String prefix = "FENCED " + token + " ";
+            if (!admitted.startsWith(prefix) ||
+                    !admitted.substring(prefix.length()).matches("[1-9][0-9]{0,17}"))
+                throw new IOException("Rust failed to bind persisted supervisor generation");
+            long actual = Long.parseLong(admitted.substring(prefix.length()));
+            if (actual <= previousLogEpoch)
+                throw new IOException("supervisor generation rolled back");
+            activationToken = token;
+            generation = actual;
+        }
+        String authority() {
+            if (activationToken == null || generation <= 0)
+                throw new IllegalStateException("unfenced disk access");
+            return activationToken + ":" + generation;
+        }
         synchronized void append(long offset, byte[] input) throws IOException {
             if (closed.get() || !process.isAlive() || next != offset)
                 throw new IOException("stale actor-issued append offset");
