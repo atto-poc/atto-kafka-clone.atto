@@ -592,7 +592,16 @@ public final class KafkaAttoTcpBridge {
     }
 
     public static void main(String[] args) throws Exception {
-        run(args, null); // legacy host-only path, not runtime-owned supervision
+        // A normal durable launch must use KafkaRuntimeSupervisorMain.
+        // Preserve the legacy bridge only when deliberately invoking the
+        // clearly marked test-double mode, never as a production fallback.
+        if (args.length > 1 && "--durable".equals(args[1]))
+            throw new SecurityException("durable Kafka requires runtime-supervisor launcher");
+        if (args.length > 1 && "--durable-host-only-test-double".equals(args[1])) {
+            args = args.clone();
+            args[1] = "--durable";
+        }
+        run(args, null);
     }
 
     /** Invoked by the compiler-backed runtime supervisor launcher. */
