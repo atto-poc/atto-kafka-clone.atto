@@ -4,7 +4,9 @@
 // A real compile/runtime acceptance test is mandatory for this new IPC grammar.
 // Host may decode/rewrite wire record headers but MUST NOT own the log or offsets.
 // IPC: APPEND + hex batch => actor prints decimal base offset, driver prints APPENDED.
-// RESET => OK; NEXT => stored batch hex or END; STOP => exit.
+// HIGH_WATERMARK returns actor offset; SEEK_BEGIN, 17× S0/S1, SEEK_END
+// chooses a bounded read cursor; NEXT returns one batch hex or END.
+// No full-log copy is needed for Fetch or ListOffsets.
 // Actor-owned append-only Array<string> avoids unsupported Map<int,string> keys.
 // One record per Kafka batch is enforced by the trusted transport until more
 // advanced variable-length offset allocation and native Bytes are supported.
@@ -18,6 +20,11 @@ define actor KafkaPartitionActor as
   let bool staged_ready = false;
   let bool live_started = false;
   let bool durable_mode = false;
+  // Fixed-width 17-bit cursor commands avoid unverified string-to-int casts.
+  // 100000 logical record cap means every valid offset fits in 17 bits.
+  let bool seeking = false;
+  let int seek_target = 0;
+  let int seek_bits = 0;
 
   on_start(): void {
     self.batches = new Array<string>();
@@ -47,6 +54,51 @@ define actor KafkaPartitionActor as
         self.live_started = true;
         self.send("APPENDED");
       fi
+      return;
+    fi
+    if self.seeking; do
+      if mail.value == "SEEK_END"; do
+        self.seeking = false;
+        if self.seek_bits != 17 || self.seek_target > self.next_offset; do
+          self.send("ERR");
+          return;
+        fi
+        self.read_index = self.seek_target;
+        self.send("OK");
+        return;
+      fi
+      if self.seek_bits >= 17; do
+        self.seeking = false;
+        self.send("ERR");
+        return;
+      fi
+      if mail.value == "S0"; do
+        self.seek_target = self.seek_target * 2;
+      elseif mail.value == "S1"; do
+        self.seek_target = self.seek_target * 2 + 1;
+      else
+        self.seeking = false;
+        self.send("ERR");
+        return;
+      fi
+      self.seek_bits = self.seek_bits + 1;
+      self.send("OK");
+      return;
+    fi
+    if mail.value == "SEEK_BEGIN"; do
+      if self.staged_ready || self.expecting_batch; do
+        self.send("ERR");
+        return;
+      fi
+      self.seeking = true;
+      self.seek_target = 0;
+      self.seek_bits = 0;
+      self.send("OK");
+      return;
+    fi
+    if mail.value == "HIGH_WATERMARK"; do
+      stdio.println(self.next_offset);
+      self.send("OFFSET");
       return;
     fi
     if mail.value == "MODE_DURABLE"; do
@@ -149,7 +201,7 @@ pub async routine main(): void {
       // Preserve the command: PREPARE/RECOVER must never become APPEND.
       worker.send(op);
       worker.send(batch.unwrap());
-    elseif op == "RESET" || op == "NEXT" || op == "COMMIT" || op == "MODE_DURABLE"; do
+    elseif op == "RESET" || op == "NEXT" || op == "COMMIT" || op == "MODE_DURABLE" || op == "SEEK_BEGIN" || op == "S0" || op == "S1" || op == "SEEK_END" || op == "HIGH_WATERMARK"; do
       worker.send(op);
     else
       worker.send("STOP");

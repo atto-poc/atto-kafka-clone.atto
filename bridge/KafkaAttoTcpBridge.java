@@ -42,6 +42,9 @@ public final class KafkaAttoTcpBridge {
     private static final int MAX_GUEST_BATCH = 64 * 1024;
     private static final int MAX_LOG_BYTES = 256 * 1024 * 1024;
     private static final int MAX_RECORDS = PartitionDiskLog.MAX_RECORDS;
+    private static final int FETCH_WINDOW_RECORDS = 64;
+    private static final int FETCH_WINDOW_BYTES = 256 * 1024;
+    private static final int SEEK_BITS = 17; // 100000 records <= 2^17
     private static final long IPC_TIMEOUT_MS = 10_000;
     private static final HexFormat HEX = HexFormat.of();
     private static final String TOPIC = "events";
@@ -55,6 +58,9 @@ public final class KafkaAttoTcpBridge {
         private final BufferedReader in;
         private final BufferedWriter out;
         private final ExecutorService ordered;
+        // Dedicated bounded single-writer filesystem task lane. Ordered IPC may
+        // await this future but never performs a physical fsync itself.
+        private final ThreadPoolExecutor diskIo;
         private final AtomicBoolean closed = new AtomicBoolean();
         private PartitionDiskLog disk;
         private long admittedBytes = 0;
@@ -70,6 +76,12 @@ public final class KafkaAttoTcpBridge {
                 t.setDaemon(true);
                 return t;
             });
+            diskIo = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(1), r -> {
+                Thread t = new Thread(r, "atto-kafka-disk-io");
+                t.setDaemon(true);
+                return t;
+            }, new ThreadPoolExecutor.AbortPolicy());
             Thread errors = new Thread(() -> {
                 try (InputStream stream = process.getErrorStream()) {
                     byte[] buf = new byte[512];
@@ -113,7 +125,7 @@ public final class KafkaAttoTcpBridge {
                             admittedBytes += batch.length;
                         });
                         return null;
-                    }, 120_000);
+                    }, 600_000);
                 }
             } catch (Exception failure) {
                 close();
@@ -175,7 +187,21 @@ public final class KafkaAttoTcpBridge {
                 if (disk != null) {
                     // Disk I/O occurs AFTER actor PREPARE returns, never within an
                     // actor critical method. Only COMMIT makes it fetch-visible.
-                    disk.append(offset, batch); // fsync every record or fail closed
+                    // Actual blocking append + fsync runs on the dedicated
+                    // filesystem task, NOT on IPC, actor, or TCP client threads.
+                    // The actor cannot COMMIT until the task completes.
+                    Future<?> flushed = diskIo.submit(() -> {
+                        disk.append(offset, batch);
+                        return null;
+                    });
+                    try {
+                        flushed.get(IPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("disk fsync interrupted, no ACK", interrupted);
+                    } catch (ExecutionException | TimeoutException failed) {
+                        throw new IOException("disk fsync failed/expired, no ACK", failed);
+                    }
                     write("COMMIT");
                     if (!"APPENDED".equals(line()))
                         throw new IOException("Atto actor did not commit durable record");
@@ -186,43 +212,85 @@ public final class KafkaAttoTcpBridge {
             }, IPC_TIMEOUT_MS);
         }
 
-        List<byte[]> snapshot() throws IOException {
+        // A window never carries the entire log across IPC; only the actor
+        // selects the cursor and returns individual immutable batch payloads.
+        record Window(long highWatermark, List<byte[]> batches) { }
+
+        private long readHighWatermark() throws IOException {
+            write("HIGH_WATERMARK");
+            String offset = line();
+            String ack = line();
+            if (!"OFFSET".equals(ack) || !offset.matches("(0|[1-9][0-9]{0,17})"))
+                throw new IOException("invalid actor watermark response");
+            long next;
+            try { next = Long.parseLong(offset); }
+            catch (NumberFormatException malformed) {
+                throw new IOException("invalid actor watermark", malformed);
+            }
+            if (next != expectedNextOffset)
+                throw new IOException("actor watermark and disk witness differ");
+            return next;
+        }
+
+        long highWatermark() throws IOException {
+            return execute(() -> readHighWatermark(), IPC_TIMEOUT_MS);
+        }
+
+        private void seekActor(long startOffset) throws IOException {
+            if (startOffset < 0 || startOffset > MAX_RECORDS)
+                throw new IOException("seek exceeds bounded actor offsets");
+            write("SEEK_BEGIN");
+            if (!"OK".equals(line())) throw new IOException("actor rejected seek start");
+            for (int shift = SEEK_BITS - 1; shift >= 0; shift--) {
+                write((startOffset & (1L << shift)) == 0 ? "S0" : "S1");
+                if (!"OK".equals(line())) throw new IOException("actor rejected seek bit");
+            }
+            write("SEEK_END");
+            if (!"OK".equals(line())) throw new IOException("actor rejected seek offset");
+        }
+
+        Window fetchWindow(long startOffset, int maxBytes) throws IOException {
+            if (maxBytes <= 0 || maxBytes > FETCH_WINDOW_BYTES)
+                throw new IOException("fetch window size out of bounds");
             return execute(() -> {
-                write("RESET");
-                if (!"OK".equals(line())) throw new IOException("Atto RESET failed");
-                ArrayList<byte[]> values = new ArrayList<>();
+                long high = readHighWatermark();
+                if (startOffset < 0 || startOffset > high)
+                    throw new KafkaWire.Malformed("fetch offset out of range");
+                seekActor(startOffset); // actor-owned cursor, not host index/map
+                ArrayList<byte[]> records = new ArrayList<>();
                 int used = 0;
-                for (int i = 0; i <= MAX_RECORDS; i++) {
+                while (records.size() < FETCH_WINDOW_RECORDS
+                        && startOffset + records.size() < high) {
                     write("NEXT");
                     String reply = line();
-                    if ("END".equals(reply)) {
-                        if (values.size() != expectedNextOffset)
-                            throw new IOException("Atto snapshot lost/mismatched records");
-                        return List.copyOf(values);
+                    if ("END".equals(reply) || "ERR".equals(reply))
+                        throw new IOException("actor prematurely ended bounded fetch");
+                    if ((reply.length() & 1) != 0 || reply.length() > MAX_GUEST_BATCH * 2)
+                        throw new IOException("invalid actor batch encoding");
+                    byte[] record;
+                    try { record = HEX.parseHex(reply); }
+                    catch (IllegalArgumentException malformed) {
+                        throw new IOException("invalid actor batch hex", malformed);
                     }
-                    if ("ERR".equals(reply) || (reply.length() & 1) != 0
-                            || reply.length() > MAX_GUEST_BATCH * 2)
-                        throw new IOException("invalid Atto record reply");
-                    byte[] bytes;
-                    try { bytes = HEX.parseHex(reply); }
-                    catch (IllegalArgumentException failure) {
-                        throw new IOException("bad Atto record encoding", failure);
-                    }
-                    if (bytes.length < 61 || bytes.length > MAX_GUEST_BATCH)
-                        throw new IOException("invalid stored Atto record size");
+                    if (record.length < 61 || record.length > MAX_GUEST_BATCH)
+                        throw new IOException("invalid actor batch length");
                     try {
-                        List<KafkaWire.Batch> records = KafkaWire.parseBatches(bytes);
-                        if (records.size() != 1 || records.get(0).recordCount() != 1
-                                || records.get(0).lastOffsetDelta() != 0)
-                            throw new IOException("unexpected Atto batch layout");
+                        List<KafkaWire.Batch> parsed = KafkaWire.parseBatches(record);
+                        if (parsed.size() != 1 || parsed.get(0).recordCount() != 1
+                                || parsed.get(0).lastOffsetDelta() != 0)
+                            throw new IOException("invalid actor batch layout");
                     } catch (KafkaWire.Malformed malformed) {
-                        throw new IOException("corrupt Atto record", malformed);
+                        throw new IOException("corrupt actor record", malformed);
                     }
-                    used += bytes.length;
-                    if (used > MAX_LOG_BYTES) throw new IOException("Atto log read quota exceeded");
-                    values.add(bytes);
+                    // A too-large first batch results in an empty fetch, not
+                    // an unbounded response or incorrect offset advancement.
+                    if (record.length > maxBytes - used) break;
+                    ByteBuffer.wrap(record).order(ByteOrder.BIG_ENDIAN)
+                            .putLong(0, startOffset + records.size());
+                    records.add(record);
+                    used += record.length;
                 }
-                throw new IOException("Atto record count quota exceeded");
+                return new Window(high, List.copyOf(records));
             }, IPC_TIMEOUT_MS);
         }
 
@@ -232,7 +300,18 @@ public final class KafkaAttoTcpBridge {
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
-            try { if (disk != null) disk.close(); } catch (IOException ignored) { }
+            // Do not release disk lease while an interrupted/slow force(true)
+            // is physically in flight. Let process exit retain the lock if
+            // this task cannot be quiesced.
+            diskIo.shutdown();
+            boolean quiesced = false;
+            try { quiesced = diskIo.awaitTermination(30, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            if (quiesced) {
+                try { if (disk != null) disk.close(); } catch (IOException ignored) { }
+            } else {
+                System.err.println("ATTO_KAFKA_DISK_TASK_NOT_QUIESCED=YES (retain lease)");
+            }
         }
     }
 
@@ -305,17 +384,15 @@ public final class KafkaAttoTcpBridge {
             KafkaRequests.FetchedPartition p = fetch.partitions().get(0);
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
-            List<byte[]> snapshots = guest.snapshot();
-            long highWatermark = snapshots.size();
-            if (p.offset() > highWatermark)
-                throw new KafkaWire.Malformed("fetch offset out of range");
+            // The actor returns only a bounded contiguous range; no Java
+            // offset ownership, full-log snapshot or O(total log size) scan.
+            int requested = Math.min(FETCH_WINDOW_BYTES,
+                    Math.min(p.maxBytes(), fetch.maxBytes()));
+            if (requested <= 0) throw new KafkaWire.Malformed("invalid fetch byte cap");
+            Guest.Window window = guest.fetchWindow(p.offset(), requested);
+            long highWatermark = window.highWatermark();
             ByteArrayOutputStream batches = new ByteArrayOutputStream();
-            for (int i = 0; i < snapshots.size(); i++) {
-                if (i < p.offset()) continue;
-                byte[] record = snapshots.get(i).clone();
-                ByteBuffer.wrap(record).order(ByteOrder.BIG_ENDIAN).putLong(0, i);
-                if (record.length > p.maxBytes() - batches.size() ||
-                        record.length > fetch.maxBytes() - batches.size()) break;
+            for (byte[] record : window.batches()) {
                 batches.writeBytes(record);
             }
             byte[] visible = batches.size() == 0 ? null : batches.toByteArray();
@@ -330,7 +407,7 @@ public final class KafkaAttoTcpBridge {
             KafkaRequests.OffsetQuery p = offsets.partitions().get(0);
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
-            long next = guest.snapshot().size();
+            long next = guest.highWatermark();
             long resolved;
             if (p.timestamp() == -1L) resolved = next;
             else if (p.timestamp() == -2L) resolved = 0L;
@@ -344,7 +421,9 @@ public final class KafkaAttoTcpBridge {
     private static void serveClient(Socket socket, Guest guest, int port) {
         try (Socket client = socket) {
             client.setSoTimeout(8_000);
-            for (int n = 0; n < 10_000; n++) {
+            // A 10k-record producer may reuse one connection for 10k requests
+            // plus metadata; keep a finite but sufficiently large frame cap.
+            for (int n = 0; n < 200_000; n++) {
                 byte[] frame = KafkaWire.readFrame(client.getInputStream());
                 if (frame == null) return;
                 byte[] response = handle(KafkaWire.decodeRequest(frame), guest, port);
