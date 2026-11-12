@@ -45,8 +45,8 @@ No backend is called a Kafka implementation before those tests pass.
 The second byte-identical file, `guest/kafka_partition_actor_native.atto`,
 executes actual `define actor KafkaPartition`, `spawn`, `send`, `stop` on
 the compiler-emitted native OresVM MAIN-domain runtime (LLVM counterpart under
-`tests/fixtures/`). The actor owns a rolling base-11 ingress-order digest and receives five
-ordered integer commands. The separate scalar fixture checks the offset
+`tests/fixtures/`). The actor owns a rolling base-11 ingress-order digest,
+awaits the native READY continuation, and then accepts five ordered integer commands. The separate scalar fixture checks the offset
 transition rules.
 
 The LLVM native execution test links **compiler-produced IR**, not host actor
@@ -56,10 +56,12 @@ At O0 and O2 it requires OS exit 43 and a genuine native runtime receipt
 with exactly five accepted commands, `processed + abandoned == 5`,
 prefix-correct ordering digest, one physically released actor heap and the
 four-domain MAIN routing receipt. The runtime may legitimately abandon queued
-DATA during immediate stop, so no test claims all five were processed.
+DATA on STOP, so no test claims all five were processed.
 
 This is an **integer-only compiled actor milestone**. The full durable actor
 still needs typed string/Bytes mail, actual stdin/async processing, broker
 TCP integration, Rust fsync admission and replay tests, and supervisor
 generation fencing parity. The new native actor proof does not replace
 those failures or claim durable Kafka over LLVM.
+
+The stronger LLVM fixture now requires physical initialization on the worker (`constructor_on_worker=1`), READY (`ready=1`), and exactly one native `SOURCE_AWAIT_READY_TRACE_PASS` receipt with verified suspension/resumption. A no-startup immediate-stop receipt can no longer pass the native actor gate.
