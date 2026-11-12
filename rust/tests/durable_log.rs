@@ -190,6 +190,9 @@ fn ten_thousand_host_only_disk_records_with_bounded_paging() {
         assert_eq!(fetched.first().unwrap(), &batch(start));
         assert_eq!(fetched.last().unwrap(), &batch(start + 1_999));
     }
+    for offset in [0u64, 1023, 4095, 8191, 9999] {
+        assert_eq!(recovered.read_from(offset, 1, 256).unwrap(), vec![batch(offset)]);
+    }
 }
 #[cfg(unix)]
 #[test]
