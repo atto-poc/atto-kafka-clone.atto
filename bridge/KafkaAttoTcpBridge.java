@@ -207,13 +207,16 @@ public final class KafkaAttoTcpBridge {
         private final BufferedReader in;
         private final BufferedWriter out;
         private final Disk disk;
+        private final SupervisorHooks supervisorHooks;
         private final ExecutorService ordered;
+        private final ExecutorService commitPublisher;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
-        Guest(List<String> command, Disk disk) throws Exception {
+        Guest(List<String> command, Disk disk, SupervisorHooks supervisorHooks) throws Exception {
             this.disk = disk;
+            this.supervisorHooks = supervisorHooks;
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -223,6 +226,14 @@ public final class KafkaAttoTcpBridge {
                 t.setDaemon(true);
                 return t;
             });
+            // Only an enqueue runs under the runtime supervisor's generation
+            // monitor; actual guest stdin I/O happens on this bounded writer.
+            commitPublisher = new ThreadPoolExecutor(1, 1, 0,
+                    TimeUnit.SECONDS, new ArrayBlockingQueue<>(2), r -> {
+                Thread t = new Thread(r, "atto-kafka-supervisor-commit");
+                t.setDaemon(true);
+                return t;
+            }, new ThreadPoolExecutor.AbortPolicy());
             Thread errors = new Thread(() -> {
                 try (InputStream stream = process.getErrorStream()) {
                     byte[] buf = new byte[512];
@@ -329,13 +340,25 @@ public final class KafkaAttoTcpBridge {
                     if (!"APPENDED".equals(ack)) throw new IOException("bad ephemeral ACK");
                 } else {
                     if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
+                    CommitGuard ticket = supervisorHooks == null ? null : supervisorHooks.beginIo();
                     disk.append(offset, batch); // fsync must succeed before COMMIT is sent
                     if (closed.get() || Thread.currentThread().isInterrupted())
                         throw new IOException("activation cancelled before actor COMMIT");
-                    write("COMMIT");
-                    write(disk.authority());
+                    if (ticket == null) {
+                        // Clearly labeled M3 host-only legacy admission path.
+                        write("COMMIT");
+                        write(disk.authority());
+                    } else {
+                        boolean enqueued = ticket.enqueueCommit(() -> commitPublisher.execute(() -> {
+                            try {
+                                if (closed.get()) return;
+                                write("COMMIT");
+                                write(disk.authority());
+                            } catch (IOException failure) { close(); }
+                        }));
+                        if (!enqueued) throw new IOException("stale supervisor fsync completion denied");
+                    }
                     if (!"APPENDED".equals(line()) || closed.get())
-
                         throw new IOException("Atto actor did not commit after durable fsync");
                 }
                 expectedNextOffset++; // continuity witness, not an allocator
@@ -421,6 +444,8 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             ordered.shutdownNow();
+            commitPublisher.shutdownNow();
+            if (supervisorHooks != null) supervisorHooks.close();
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
