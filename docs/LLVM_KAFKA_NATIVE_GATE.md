@@ -39,3 +39,26 @@ Next gates are a real LLVM native actor+mailbox/stdio guest, compatible actor
 shutdown/fence semantics, and then a complete official-client/10k-SIGKILL/
 recovery run with native LLVM guest on the exact repository/compiler heads.
 No backend is called a Kafka implementation before those tests pass.
+
+## Native LLVM integer-message actor vertical slice
+
+The second byte-identical file, `guest/kafka_partition_actor_native.atto`,
+executes actual `define actor KafkaPartition`, `spawn`, `send`, `stop` on
+the compiler-emitted native OresVM MAIN-domain runtime (LLVM counterpart under
+`tests/fixtures/`). The actor owns `next_offset` and a rolling base-11
+ordering digest; it receives five ordered integer commands.
+
+The LLVM native execution test links **compiler-produced IR**, not host actor
+emulation, to the repository's `ActorOwnedI64Heap`, `NativeActorScheduler`,
+`NativeOresVM`, `SourceActorBootstrap`, and continuation/trace C runtime.
+At O0 and O2 it requires OS exit 43 and a genuine native runtime receipt
+with exactly five accepted commands, `processed + abandoned == 5`,
+prefix-correct ordering digest, one physically released actor heap and the
+four-domain MAIN routing receipt. The runtime may legitimately abandon queued
+DATA during immediate stop, so no test claims all five were processed.
+
+This is an **integer-only compiled actor milestone**. The full durable actor
+still needs typed string/Bytes mail, actual stdin/async processing, broker
+TCP integration, Rust fsync admission and replay tests, and supervisor
+generation fencing parity. The new native actor proof does not replace
+those failures or claim durable Kafka over LLVM.

@@ -59,5 +59,11 @@ if "$compiler" "$durable" > "$tmp/durable.ll" 2> "$tmp/durable.err"; then
 fi
 test ! -s "$tmp/durable.ll" && test -s "$tmp/durable.err"
 echo "ATTO_KAFKA_LLVM_DURABLE_ACTOR=UNSUPPORTED_FAIL_CLOSED"
+llvm_actor="$llvm/tests/fixtures/kafka_partition_actor_native.atto"
+kafka_actor="$root/guest/kafka_partition_actor_native.atto"
+test -f "$llvm_actor" && test -f "$kafka_actor"
+test "$(git hash-object "$kafka_actor")" = "$(git hash-object "$llvm_actor")"
+echo "KAFKA_NATIVE_ACTOR_BLOB=$(git hash-object "$kafka_actor")"
+bash "$llvm/tests/native_kafka_scalar_execution.sh" "$compiler"
 echo "ATTO_KAFKA_LLVM_TCP_BROKER=NOT_EXECUTED"
 echo "ATTO_KAFKA_LLVM_FSYNC=NOT_EXECUTED"
