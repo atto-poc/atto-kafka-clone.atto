@@ -579,7 +579,26 @@ public final class KafkaAttoTcpBridge {
         }
     }
 
+    private static Disk startDisk(String binary, String directory,
+                                  SupervisorHooks hooks) throws IOException {
+        Disk disk = new Disk(binary, directory, hooks != null);
+        try {
+            if (hooks != null) hooks.bind(disk);
+            return disk;
+        } catch (RuntimeException | IOException error) {
+            disk.close();
+            throw error;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        run(args, null); // legacy host-only path, not runtime-owned supervision
+    }
+
+    /** Invoked by the compiler-backed runtime supervisor launcher. */
+    static void run(String[] args, SupervisorHooks supervisorHooks) throws Exception {
+        if (supervisorHooks != null && (args.length < 4 || !"--durable".equals(args[1])))
+            throw new IllegalArgumentException("runtime supervisor requires durable mode");
         if (args.length < 4 || !args[0].matches("[0-9]{1,5}"))
             throw new IllegalArgumentException("usage: PORT -- <guest...> or PORT --durable DIR RUST_BIN -- <guest...>");
         int port = Integer.parseInt(args[0]);
@@ -589,8 +608,8 @@ public final class KafkaAttoTcpBridge {
                 || (!durable && !"--".equals(args[1])))
             throw new IllegalArgumentException("invalid bridge mode");
         List<String> command = Arrays.asList(args).subList(durable ? 5 : 2, args.length);
-        try (Disk disk = durable ? new Disk(args[3], args[2]) : null;
-             Guest guest = new Guest(command, disk);
+        try (Disk disk = durable ? startDisk(args[3], args[2], supervisorHooks) : null;
+             Guest guest = new Guest(command, disk, supervisorHooks);
              ServerSocket listener = new ServerSocket()) {
             // SO_REUSEADDR permits an immediate loopback restart after SIGKILL
             // and lingering TIME_WAIT sockets. It is not SO_REUSEPORT; the
