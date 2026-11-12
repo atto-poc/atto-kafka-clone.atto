@@ -6,6 +6,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 const HEADER: usize = 32;
 const MAGIC: &[u8; 4] = b"ATK3";
+const ACK_MAGIC: &[u8; 4] = b"AKC1";
+const ACK_FRAME: usize = 24;
+const MAX_ACK_BYTES: u64 = 16 * 1024 * 1024;
 fn bad(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, m) }
 fn fence(m: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, m) }
 fn fsync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
@@ -15,6 +18,69 @@ fn checked_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 fn name(base: u64, extension: &str) -> String { format!("{base:020}.{extension}") }
+// The separate checksummed acknowledgment ledger makes it impossible for
+// recovery to silently trim any offset that was acknowledged after fsync.
+// A complete damaged ledger frame is corruption; only an incomplete final
+// ledger frame is an unacknowledged in-flight checkpoint.
+fn read_ack_floor(root: &Path, has_segments: bool) -> io::Result<(u64, u64)> {
+    let path = root.join(".acked");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() =>
+            return Err(fence("unsafe acknowledgment ledger")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if has_segments { return Err(bad("acknowledgment ledger missing: explicit migration required")); }
+            let file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+            file.sync_all()?;
+            fsync_dir(root)?;
+            return Ok((0, 0));
+        }
+        Err(e) => return Err(e),
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_ACK_BYTES { return Err(bad("acknowledgment ledger quota")); }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut bytes)?;
+    let complete = bytes.len() / ACK_FRAME * ACK_FRAME;
+    let mut floor = 0u64;
+    let mut epoch = 0u64;
+    for frame in bytes[..complete].chunks_exact(ACK_FRAME) {
+        if &frame[..4] != ACK_MAGIC
+            || u32::from_be_bytes(frame[20..24].try_into().unwrap()) != crc32c(&frame[..20]) {
+            return Err(bad("corrupt acknowledgment checkpoint"));
+        }
+        let next = u64::from_be_bytes(frame[4..12].try_into().unwrap());
+        let generation = u64::from_be_bytes(frame[12..20].try_into().unwrap());
+        if next <= floor || generation < epoch { return Err(bad("nonmonotonic acknowledgment checkpoint")); }
+        floor = next;
+        epoch = generation;
+    }
+    if complete < bytes.len() {
+        file.set_len(complete as u64)?;
+        file.sync_all()?;
+    }
+    Ok((floor, epoch))
+}
+fn persist_ack(root: &Path, next: u64, epoch: u64) -> io::Result<()> {
+    let path = root.join(".acked");
+    checked_file(&path)?;
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    let size = file.metadata()?.len();
+    if size % ACK_FRAME as u64 != 0 || size + ACK_FRAME as u64 > MAX_ACK_BYTES {
+        return Err(bad("acknowledgment ledger exhausted or damaged"));
+    }
+    let mut frame = [0u8; ACK_FRAME];
+    frame[..4].copy_from_slice(ACK_MAGIC);
+    frame[4..12].copy_from_slice(&next.to_be_bytes());
+    frame[12..20].copy_from_slice(&epoch.to_be_bytes());
+    let checksum = crc32c(&frame[..20]);
+    frame[20..24].copy_from_slice(&checksum.to_be_bytes());
+    file.write_all(&frame)?;
+    file.sync_data()?;
+    Ok(())
+}
+
 fn checksum(header: &[u8; HEADER], batch: &[u8]) -> u32 {
     let mut bytes = Vec::with_capacity(28 + batch.len());
     bytes.extend_from_slice(&header[..28]);
@@ -67,7 +133,7 @@ struct Segment { base: u64, end: u64, bytes: u64, positions: Vec<u64> }
 #[derive(Debug)]
 pub struct Log {
     root: PathBuf, config: Config, segments: Vec<Segment>,
-    next: u64, epoch: u64, bytes: u64, poisoned: bool,
+    next: u64, epoch: u64, bytes: u64, ack_floor: u64, ack_epoch: u64, poisoned: bool,
 }
 impl Log {
     pub fn open(path: impl AsRef<Path>, config: Config) -> io::Result<Self> {
@@ -85,6 +151,7 @@ impl Log {
             checked_file(&entry.path())?;
             let filename = entry.file_name();
             let s = filename.to_str().ok_or_else(|| bad("non-UTF8 name"))?;
+            if s == ".acked" { continue; }
             let stem = s.strip_suffix(".log").or_else(|| s.strip_suffix(".index"))
                 .or_else(|| s.strip_suffix(".index.tmp")).ok_or_else(|| bad("unexpected log file"))?;
             if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
@@ -97,11 +164,15 @@ impl Log {
         bases.sort_unstable();
         if bases.len() > config.max_segments { return Err(bad("too many segments")); }
         if bases.first().is_some_and(|v| *v != 0) { return Err(bad("partition begins at wrong offset")); }
+        let (ack_floor, ack_epoch) = read_ack_floor(&root, !bases.is_empty())?;
         let mut log = Self { root, config, segments: Vec::new(),
-            next: 0, epoch: 0, bytes: 0, poisoned: false };
+            next: 0, epoch: 0, bytes: 0, ack_floor, ack_epoch, poisoned: false };
         for (i, &base) in bases.iter().enumerate() {
             if base != log.next { return Err(bad("segment offset gap or overlap")); }
             log.recover_segment(base, i + 1 == bases.len())?;
+        }
+        if log.next < ack_floor || log.epoch < ack_epoch {
+            return Err(bad("previously acknowledged records or leader epoch missing"));
         }
         Ok(log)
     }
@@ -133,6 +204,7 @@ impl Log {
         while cursor < size {
             if size - cursor < HEADER as u64 {
                 if !last { return Err(bad("torn non-final header")); }
+                if self.next < self.ack_floor { return Err(bad("torn fsync-acknowledged header")); }
                 file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
             }
             file.seek(SeekFrom::Start(cursor))?;
@@ -147,6 +219,7 @@ impl Log {
                 .ok_or_else(|| bad("length overflow"))?;
             if end > size {
                 if !last { return Err(bad("torn non-final payload")); }
+                if self.next < self.ack_floor { return Err(bad("torn fsync-acknowledged payload")); }
                 file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
             }
             let mut bytes = vec![0u8; len];
@@ -218,7 +291,12 @@ impl Log {
             }
             index.write_all(&offset.to_be_bytes())?;
             index.write_all(&seg.bytes.to_be_bytes())?;
-            if ack == Ack::Fsync { index.sync_data()?; }
+            if ack == Ack::Fsync {
+                index.sync_data()?;
+                // This barrier follows log+index fsync. It MUST complete
+                // before the actor can receive a successful SYNCED receipt.
+                persist_ack(&self.root, offset + 1, epoch)?;
+            }
             Ok(())
         })();
         if let Err(err) = operation { self.poisoned = true; return Err(err); }
@@ -226,6 +304,7 @@ impl Log {
         seg.positions.push(seg.bytes);
         seg.bytes += size; seg.end += 1;
         self.bytes += size; self.next += 1; self.epoch = epoch;
+        if ack == Ack::Fsync { self.ack_floor = self.next; self.ack_epoch = epoch; }
         Ok(Receipt { offset, epoch, fsynced: ack == Ack::Fsync })
     }
     /// Range fetch uses in-memory positions created only by CRC-validated
