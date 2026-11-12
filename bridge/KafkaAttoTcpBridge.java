@@ -202,8 +202,18 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             process.destroyForcibly();
-            try { in.close(); } catch (IOException ignored) { }
-            try { out.close(); } catch (IOException ignored) { }
+            // Do not report the physical writer lease as released merely
+            // because a kill was requested; wait for the helper to exit.
+            try {
+                if (!process.waitFor(5, TimeUnit.SECONDS))
+                    throw new IllegalStateException("Rust storage process did not quiesce");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while draining storage helper", interrupted);
+            } finally {
+                try { in.close(); } catch (IOException ignored) { }
+                try { out.close(); } catch (IOException ignored) { }
+            }
         }
     }
 
