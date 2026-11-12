@@ -54,6 +54,11 @@ fn setup(args: &[String]) -> io::Result<(Log, File)> {
         .to_str().ok_or_else(|| invalid("non-UTF8 data directory"))?;
     if base.is_empty() || base == "." || base == ".." { return Err(invalid("invalid partition name")); }
     let lock_path = root_parent.join(format!("{base}.writer.lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(invalid("symlink or nonregular writer lock"));
+        }
+    }
     let lock = OpenOptions::new().read(true).write(true).create(true).open(lock_path)?;
     if !lock.metadata()?.is_file() { return Err(invalid("unsafe writer lock")); }
     lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "partition writer already active"))?;
@@ -62,6 +67,27 @@ fn setup(args: &[String]) -> io::Result<(Log, File)> {
     let log = Log::open(root, cfg)?;
     if log.next_offset() > 100_000 { return Err(invalid("recovery actor offset limit")); }
     Ok((log, lock))
+}
+fn bounded_command<R: BufRead>(input: &mut R, result: &mut String) -> io::Result<usize> {
+    result.clear();
+    loop {
+        let (n, newline) = {
+            let available = input.fill_buf()?;
+            if available.is_empty() {
+                return if result.is_empty() { Ok(0) } else { Err(invalid("unterminated IPC line")) };
+            }
+            let n = available.iter().position(|b| *b == b'\n')
+                .map_or(available.len(), |p| p + 1);
+            if result.len() + n > MAX_LINE { return Err(invalid("oversized IPC line")); }
+            let text = std::str::from_utf8(&available[..n])
+                .map_err(|_| invalid("non-ASCII IPC input"))?;
+            if !text.is_ascii() { return Err(invalid("non-ASCII IPC command")); }
+            result.push_str(text);
+            (n, available[n - 1] == b'\n')
+        };
+        input.consume(n);
+        if newline { return Ok(result.len()); }
+    }
 }
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -73,10 +99,8 @@ fn run() -> io::Result<()> {
     let mut input = BufReader::new(input.lock());
     let mut buffer = String::new();
     loop {
-        buffer.clear();
-        let bytes = input.read_line(&mut buffer)?;
+        let bytes = bounded_command(&mut input, &mut buffer)?;
         if bytes == 0 { return Ok(()); } // EOF = supervisor death or shutdown
-        if bytes > MAX_LINE || !buffer.ends_with('\n') { return Err(invalid("oversized IPC command")); }
         let command = buffer.trim_end_matches('\n');
         if command == "QUIT" {
             writeln!(output, "BYE")?; output.flush()?;
