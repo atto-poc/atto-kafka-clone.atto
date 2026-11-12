@@ -6,10 +6,34 @@
 //! An OS writer lease is held until process death. Caller MUST be sole trusted
 //! supervisor, and the data directory MUST be private, not attacker writable.
 use atto_kafka_wire_oracle::durable::{Ack, Config, Log};
+#[cfg(feature = "fault-injection")]
+use atto_kafka_wire_oracle::durable::FaultPhase;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
+
+#[cfg(feature = "fault-injection")]
+fn test_fault_phase() -> io::Result<Option<FaultPhase>> {
+    let raw = match std::env::var("ATTO_KAFKA_TEST_FAULT") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err(invalid("invalid fault test env")),
+    };
+    let phase = match raw.as_str() {
+        "BEFORE_ROTATE" => FaultPhase::BeforeRotate,
+        "AFTER_ROTATE" => FaultPhase::AfterRotate,
+        "BEFORE_WRITE" => FaultPhase::BeforeWrite,
+        "AFTER_HEADER_WRITE" => FaultPhase::AfterHeaderWrite,
+        "AFTER_PAYLOAD_WRITE" => FaultPhase::AfterPayloadWrite,
+        "AFTER_LOG_FSYNC" => FaultPhase::AfterLogFsync,
+        "AFTER_INDEX_WRITE" => FaultPhase::AfterIndexWrite,
+        "AFTER_INDEX_FSYNC" => FaultPhase::AfterIndexFsync,
+        _ => return Err(invalid("unknown fault test phase")),
+    };
+    eprintln!("ATK3_FAULT_INJECTION_TEST_BINARY=ENABLED phase={raw}");
+    Ok(Some(phase))
+}
 const MAX_LINE: usize = 2 * 65536 + 128;
 const MAX_TOTAL: u64 = 64 * 1024 * 1024;
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
@@ -91,6 +115,10 @@ fn bounded_command<R: BufRead>(input: &mut R, result: &mut String) -> io::Result
 }
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // No fault selector or environment read exists in the ordinary
+    // production build. The feature must be explicitly compiled in CI.
+    #[cfg(feature = "fault-injection")]
+    let test_fault = test_fault_phase()?;
     let (mut log, _lease) = setup(&args)?;
     let mut output = BufWriter::new(io::stdout().lock());
     writeln!(output, "RECOVERED {} {}", log.next_offset(), log.epoch())?;
@@ -113,6 +141,19 @@ fn run() -> io::Result<()> {
                 let epoch = epoch.parse::<u64>().map_err(|_| invalid("actor epoch"))?;
                 if offset >= 100_000 { return Err(invalid("actor offset quota")); }
                 let record = decode(hex)?;
+                #[cfg(feature = "fault-injection")]
+                let r = if let Some(fault) = test_fault {
+                    log.append_fault_injected(offset, epoch, &record, Ack::Fsync, |phase| {
+                        if phase == fault {
+                            return Err(io::Error::new(io::ErrorKind::Other,
+                                format!("INJECTED_ATK3_FAULT_{phase:?}")));
+                        }
+                        Ok(())
+                    })?
+                } else {
+                    log.append(offset, epoch, &record, Ack::Fsync)?
+                };
+                #[cfg(not(feature = "fault-injection"))]
                 let r = log.append(offset, epoch, &record, Ack::Fsync)?;
                 if !r.fsynced || r.offset != offset { return Err(invalid("fsync receipt failure")); }
                 writeln!(output, "SYNCED {offset}")?;

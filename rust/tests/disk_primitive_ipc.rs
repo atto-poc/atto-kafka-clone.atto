@@ -103,7 +103,7 @@ fn complete_checksum_corruption_refuses_startup() {
     assert_eq!(fs::read(entry).unwrap(), bytes);
 }
 #[test]
-fn a_partially_written_tail_is_truncated_to_last_valid_ack() {
+fn a_partially_written_tail_refuses_restart_and_is_preserved() {
     let scratch = Scratch::new();
     let mut owner = Server::start(&scratch.log());
     assert_eq!(owner.line(), "RECOVERED 0 0");
@@ -113,10 +113,12 @@ fn a_partially_written_tail_is_truncated_to_last_valid_ack() {
     let entry = scratch.log().join("00000000000000000000.log");
     let before = fs::metadata(&entry).unwrap().len();
     OpenOptions::new().append(true).open(&entry).unwrap().write_all(b"ATK3\x01").unwrap();
+    let uncertain = fs::read(&entry).unwrap();
+    assert_eq!(uncertain.len() as u64, before + 5);
     let mut recovered = Server::start(&scratch.log());
-    assert_eq!(recovered.line(), "RECOVERED 1 0");
-    assert_eq!(recovered.command("READ 0"), format!("BATCH {}", hex(0)));
-    assert_eq!(fs::metadata(entry).unwrap().len(), before);
+    assert_eq!(recovered.line(), "", "no RECOVERED receipt on torn tail");
+    assert!(!recovered.child.wait().unwrap().success());
+    assert_eq!(fs::read(entry).unwrap(), uncertain, "no silent truncation");
 }
 #[cfg(unix)]
 #[test]

@@ -55,7 +55,7 @@ fn fsync_rotation_and_restart_preserve_continuous_actor_offsets() {
     assert!(log.append(121, 3, &batch(121), Ack::Fsync).is_err());
 }
 #[test]
-fn partial_header_recovers_last_confirmed_entry() {
+fn partial_header_requires_explicit_repair_without_deleting_bytes() {
     let temp = Scratch::new();
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
@@ -65,13 +65,13 @@ fn partial_header_recovers_last_confirmed_entry() {
     let before = fs::metadata(&file).unwrap().len();
     OpenOptions::new().append(true).open(&file).unwrap()
         .write_all(b"ATK3\x00").unwrap();
-    let recovered = Log::open(&root, cfg()).unwrap();
-    assert_eq!(recovered.next_offset(), 1);
-    assert_eq!(fs::metadata(file).unwrap().len(), before);
-    assert_eq!(recovered.read_from(0, 4, 512).unwrap(), vec![batch(0)]);
+    let observed = fs::read(&file).unwrap();
+    assert_eq!(observed.len() as u64, before + 5);
+    assert!(Log::open(&root, cfg()).is_err(), "no silent removal of uncertain ACK");
+    assert_eq!(fs::read(&file).unwrap(), observed, "invalid tail retained");
 }
 #[test]
-fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
+fn partial_payload_fails_closed_without_silent_offset_loss() {
     let temp = Scratch::new();
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
@@ -84,10 +84,11 @@ fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
     fs::write(&file, &data[..boundary + 45]).unwrap();
     let index = segments(&root, ".index").pop().unwrap();
     fs::write(&index, b"bad derived index").unwrap();
-    let recovered = Log::open(&root, cfg()).unwrap();
-    assert_eq!(recovered.next_offset(), 1);
-    assert_eq!(recovered.read_from(0, 5, 512).unwrap(), vec![batch(0)]);
-    assert_eq!(fs::metadata(index).unwrap().len(), 16);
+    let truncated = fs::read(&file).unwrap();
+    let original_index = fs::read(&index).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "unknown commit state must fail closed");
+    assert_eq!(fs::read(&file).unwrap(), truncated);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
 }
 #[test]
 fn full_corruption_fails_instead_of_dropping_acknowledged_record() {
