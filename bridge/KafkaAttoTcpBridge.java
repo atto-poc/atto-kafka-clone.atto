@@ -119,6 +119,28 @@ public final class KafkaAttoTcpBridge {
             }
             throw new IOException("oversized disk response");
         }
+        /**
+         * Decode one exact bounded binary storage frame. A reused four-byte
+         * scratch prefix avoids temporary allocations per record; neither a
+         * malformed length nor a partial payload can be treated as a batch.
+         * Kafka CRC, offsets and actor watermark are checked by readRange.
+         */
+        static byte[] readBoundedBatch(InputStream source, byte[] lengthPrefix,
+                                       int remainingBudget) throws IOException {
+            if (source == null || lengthPrefix == null || lengthPrefix.length != 4
+                    || remainingBudget < 0)
+                throw new IOException("invalid binary decoder arguments");
+            if (source.readNBytes(lengthPrefix, 0, 4) != 4)
+                throw new IOException("truncated binary range length");
+            int length = ByteBuffer.wrap(lengthPrefix).order(ByteOrder.BIG_ENDIAN).getInt();
+            if (length < 61 || length > MAX_GUEST_BATCH || length > remainingBudget)
+                throw new IOException("invalid bounded binary batch length");
+            byte[] batch = source.readNBytes(length);
+            if (batch.length != length)
+                throw new IOException("truncated binary batch");
+            return batch;
+        }
+
         private void write(String value) throws IOException {
             if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0)
                 throw new IOException("invalid IPC command");
@@ -225,29 +247,17 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("range exceeds authorized request");
                 ArrayList<byte[]> result = new ArrayList<>(count);
                 int used = 0;
-                // Reuse one length prefix across the entire range; the
-                // payload itself is bounded to 64 KiB per decoded record.
+                // Use one buffered byte stream for ASCII headers and binary
+                // frames; mixing Reader/InputStream can desynchronize Fetches.
                 byte[] lengthBytes = new byte[4];
                 for (int i = 0; i < count; i++) {
-                    // Read the four-byte binary length and payload from the
-                    // SAME buffered input as the ASCII header. Mixing a Reader
-                    // and InputStream would allow read-ahead to desynchronize
-                    // responses under back-to-back Fetch requests.
-                    if (in.readNBytes(lengthBytes, 0, 4) != 4)
-                        throw new IOException("truncated binary range length");
-                    int length = ByteBuffer.wrap(lengthBytes).order(ByteOrder.BIG_ENDIAN).getInt();
-                    if (length < 61 || length > MAX_GUEST_BATCH
-                            || length > maxBytes - used)
-                        throw new IOException("invalid bounded binary batch length");
-                    byte[] batch = in.readNBytes(length);
-                    if (batch.length != length)
-                        throw new IOException("truncated binary batch");
+                    byte[] batch = readBoundedBatch(in, lengthBytes, maxBytes - used);
                     List<KafkaWire.Batch> validated = KafkaWire.parseBatches(batch);
                     if (validated.size() != 1 || validated.get(0).baseOffset() != from + i
                             || validated.get(0).recordCount() != 1
                             || validated.get(0).lastOffsetDelta() != 0)
                         throw new IOException("range record offset or framing mismatch");
-                    used += length;
+                    used += batch.length;
                     result.add(batch);
                 }
                 if (!("END_RANGE_BIN " + activationToken).equals(line()))
