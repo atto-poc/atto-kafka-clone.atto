@@ -225,13 +225,15 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("range exceeds authorized request");
                 ArrayList<byte[]> result = new ArrayList<>(count);
                 int used = 0;
+                // Reuse one length prefix across the entire range; the
+                // payload itself is bounded to 64 KiB per decoded record.
+                byte[] lengthBytes = new byte[4];
                 for (int i = 0; i < count; i++) {
                     // Read the four-byte binary length and payload from the
                     // SAME buffered input as the ASCII header. Mixing a Reader
                     // and InputStream would allow read-ahead to desynchronize
                     // responses under back-to-back Fetch requests.
-                    byte[] lengthBytes = in.readNBytes(4);
-                    if (lengthBytes.length != 4)
+                    if (in.readNBytes(lengthBytes, 0, 4) != 4)
                         throw new IOException("truncated binary range length");
                     int length = ByteBuffer.wrap(lengthBytes).order(ByteOrder.BIG_ENDIAN).getInt();
                     if (length < 61 || length > MAX_GUEST_BATCH
