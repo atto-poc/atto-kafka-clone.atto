@@ -479,11 +479,24 @@ public final class KafkaAttoTcpBridge {
             if (!closed.compareAndSet(false, true)) return;
             ordered.shutdownNow();
             commitPublisher.shutdownNow();
-            if (supervisorHooks != null) supervisorHooks.close();
             process.destroyForcibly();
-            try { in.close(); } catch (IOException ignored) { }
-            try { out.close(); } catch (IOException ignored) { }
-            if (disk != null) disk.close();
+            // The physical guest must be gone before retiring this host
+            // supervisor adapter or reusing the partition's storage lease.
+            try {
+                if (!process.waitFor(5, TimeUnit.SECONDS))
+                    throw new IllegalStateException("Atto guest did not physically quiesce");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while draining Atto guest", interrupted);
+            } finally {
+                try { in.close(); } catch (IOException ignored) { }
+                try { out.close(); } catch (IOException ignored) { }
+                try {
+                    if (disk != null) disk.close();
+                } finally {
+                    if (supervisorHooks != null) supervisorHooks.close();
+                }
+            }
         }
     }
 
