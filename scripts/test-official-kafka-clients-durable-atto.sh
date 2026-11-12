@@ -131,7 +131,29 @@ start_broker() {
   tail -n 100 "$tmp/server.err" >&2 || true
   return 1
 }
+verify_generation_frames() {
+  local expected="$1"
+  local ledger="$tmp/data/partition/.supervisor_epoch"
+  test -f "$ledger"
+  test ! -L "$ledger"
+  local bytes
+  bytes="$(wc -c < "$ledger")"
+  if (( bytes != expected * 16 )); then
+    echo "DURABLE_SUPERVISOR_GENERATION=FAIL expected=$expected size=$bytes" >&2
+    return 1
+  fi
+  echo "DURABLE_SUPERVISOR_GENERATION=VERIFIED generation=$expected"
+}
 start_broker
+verify_generation_frames 1
+# A supervisor replacement must durably advance its epoch even if no
+# records were written during the prior activation.
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null || true
+pid=""
+sleep 0.5
+start_broker
+verify_generation_frames 2
 java -cp "$tmp/classes:$client_cp" KafkaOfficialClientContractTest \
   --produce-only --port "$port" "$first"
 echo "ATTO_KAFKA_DURABLE_FSYNC_ACK=EXECUTED_PASS count=$first"
@@ -142,6 +164,7 @@ echo "ATTO_KAFKA_DURABLE_KILL=SIGKILL"
 # Rust primitive sees stdin EOF after its supervisor dies and releases its lease.
 sleep 0.5
 start_broker
+verify_generation_frames 3
 java -cp "$tmp/classes:$client_cp" KafkaOfficialClientContractTest \
   --consume-only --port "$port" "$first"
 echo "ATTO_KAFKA_DURABLE_RESTART_RECOVERY=EXECUTED_PASS records=$first"
