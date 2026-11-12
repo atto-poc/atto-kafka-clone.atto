@@ -39,7 +39,14 @@ impl EpochLedger {
                 if has_records {
                     return Err(invalid("legacy partition requires offline supervisor-epoch migration"));
                 }
-                let file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+                let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+                // A CRC-protected generation-zero anchor distinguishes an
+                // initialized ledger from a truncated-to-empty ledger.
+                let mut genesis = [0u8; FRAME];
+                genesis[..4].copy_from_slice(MAGIC);
+                let checksum = crc32c(&genesis[..12]);
+                genesis[12..16].copy_from_slice(&checksum.to_be_bytes());
+                file.write_all(&genesis)?;
                 file.sync_all()?;
                 File::open(root)?.sync_all()?;
             }
@@ -47,19 +54,22 @@ impl EpochLedger {
         }
         let mut file = File::open(&path)?;
         let size = file.metadata()?.len();
-        if size > LIMIT || size % FRAME as u64 != 0 {
+        if size < FRAME as u64 || size > LIMIT || size % FRAME as u64 != 0 {
             return Err(invalid("supervisor epoch truncated or oversized"));
         }
         let mut bytes = Vec::with_capacity(size as usize);
         file.read_to_end(&mut bytes)?;
         let mut last = 0u64;
-        for frame in bytes.chunks_exact(FRAME) {
+        for (i, frame) in bytes.chunks_exact(FRAME).enumerate() {
             if &frame[..4] != MAGIC ||
                 u32::from_be_bytes(frame[12..16].try_into().unwrap()) != crc32c(&frame[..12]) {
                 return Err(invalid("supervisor epoch CRC32C"));
             }
             let current = u64::from_be_bytes(frame[4..12].try_into().unwrap());
-            if current != last.checked_add(1).ok_or_else(|| invalid("supervisor epoch overflow"))? {
+            if i == 0 {
+                if current != 0 { return Err(invalid("missing generation-zero anchor")); }
+            } else if current != last.checked_add(1)
+                .ok_or_else(|| invalid("supervisor epoch overflow"))? {
                 return Err(invalid("stale, duplicate or gapped supervisor epoch"));
             }
             last = current;
@@ -86,7 +96,7 @@ impl EpochLedger {
                 return Err(invalid("unsafe supervisor epoch during activation"));
             }
             let mut file = OpenOptions::new().append(true).open(&self.path)?;
-            if file.metadata()?.len() != self.last * FRAME as u64 ||
+            if file.metadata()?.len() != (self.last + 1) * FRAME as u64 ||
                 file.metadata()?.len() + FRAME as u64 > LIMIT {
                 return Err(invalid("supervisor epoch file changed or exhausted"));
             }
