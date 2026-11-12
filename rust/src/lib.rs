@@ -111,3 +111,4 @@ pub fn inspect_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
 }
 
 pub mod durable;
+pub mod supervisor_epoch;
