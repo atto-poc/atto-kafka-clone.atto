@@ -44,7 +44,7 @@ pub enum Ack { Write, Fsync }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaultPhase {
     BeforeRotate, AfterRotate, BeforeWrite, AfterHeaderWrite,
-    AfterPayloadWrite, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
+    AfterPayloadWrite, BeforeLogFsync, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -255,7 +255,13 @@ impl Log {
             hook(FaultPhase::AfterHeaderWrite)?;
             file.write_all(batch)?;
             hook(FaultPhase::AfterPayloadWrite)?;
-            if ack == Ack::Fsync { file.sync_data()?; }
+            if ack == Ack::Fsync {
+                // Test-only hook normally no-op. It allows a controlled
+                // cancellation barrier at the actual pre-fsync syscall
+                // boundary without modifying the production syscall path.
+                hook(FaultPhase::BeforeLogFsync)?;
+                file.sync_data()?;
+            }
             hook(FaultPhase::AfterLogFsync)?;
             let mut index = OpenOptions::new().append(true).open(idxpath)?;
             if index.metadata()?.len() != (seg.end - seg.base) * 16 {
