@@ -45,6 +45,7 @@ public final class KafkaAttoTcpBridge {
     private static final int MAX_LOG_BYTES = 8 * 1024 * 1024;
     private static final int MAX_RECORDS = 4096;
     private static final long IPC_TIMEOUT_MS = 10_000;
+    private static final int MAX_RANGE_BYTES = 128 * MAX_GUEST_BATCH;
     private static final HexFormat HEX = HexFormat.of();
     private static final String TOPIC = "events";
     private static final int PARTITION = 0;
@@ -199,6 +200,63 @@ public final class KafkaAttoTcpBridge {
                 return batch;
             } catch (IOException error) { close(); throw error; }
         }
+        /**
+         * Fetch a bounded, CRC-validated range under one physical Rust process
+         * round trip. Actor-issued watermark remains the authorization ceiling.
+         * The disk helper never allocates Kafka offsets or authorizes acks.
+         */
+        synchronized List<byte[]> readRange(long from, int limit, int maxBytes) throws IOException {
+            if (closed.get() || !process.isAlive() || activationToken == null
+                    || from < 0 || from > next || limit < 0 || limit > 128
+                    || maxBytes < 0 || maxBytes > MAX_RANGE_BYTES)
+                throw new IOException("invalid durable range request");
+            try {
+                write("READ_RANGE " + activationToken + " " + from + " " + limit + " " + maxBytes);
+                String prefix = "RANGE " + activationToken + " ";
+                String header = line();
+                if (!header.startsWith(prefix))
+                    throw new IOException("missing fenced range header");
+                String amount = header.substring(prefix.length());
+                if (!amount.matches("(0|[1-9][0-9]{0,2})"))
+                    throw new IOException("noncanonical range count");
+                int count = Integer.parseInt(amount);
+                if (count > limit || count > next - from)
+                    throw new IOException("range exceeds authorized request");
+                ArrayList<byte[]> result = new ArrayList<>(count);
+                int used = 0;
+                String recordPrefix = "BATCH " + activationToken + " ";
+                for (int i = 0; i < count; i++) {
+                    String reply = line();
+                    if (!reply.startsWith(recordPrefix))
+                        throw new IOException("stale or malformed range record");
+                    String hex = reply.substring(recordPrefix.length());
+                    if (hex.length() < 122 || hex.length() > 2 * MAX_GUEST_BATCH
+                            || (hex.length() & 1) != 0)
+                        throw new IOException("invalid range batch length");
+                    byte[] batch;
+                    try { batch = HEX.parseHex(hex); }
+                    catch (IllegalArgumentException invalid) {
+                        throw new IOException("invalid range batch hex", invalid);
+                    }
+                    if (batch.length > maxBytes - used)
+                        throw new IOException("range byte budget exceeded");
+                    List<KafkaWire.Batch> validated = KafkaWire.parseBatches(batch);
+                    if (validated.size() != 1 || validated.get(0).baseOffset() != from + i
+                            || validated.get(0).recordCount() != 1
+                            || validated.get(0).lastOffsetDelta() != 0)
+                        throw new IOException("range record offset or framing mismatch");
+                    used += batch.length;
+                    result.add(batch);
+                }
+                if (!("END_RANGE " + activationToken).equals(line()))
+                    throw new IOException("missing fenced range terminator");
+                return List.copyOf(result);
+            } catch (IOException error) {
+                close();
+                throw error;
+            }
+        }
+
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             process.destroyForcibly();
@@ -423,15 +481,8 @@ public final class KafkaAttoTcpBridge {
                 if (from < 0 || from > highWatermark || highWatermark > expectedNextOffset
                         || maxBytes < 0 || maxBytes > MAX_LOG_BYTES)
                     throw new IOException("invalid authorized disk range");
-                ArrayList<byte[]> result = new ArrayList<>();
-                int bytes = 0;
-                for (long offset = from; offset < highWatermark && result.size() < 128; offset++) {
-                    byte[] batch = disk.read(offset);
-                    if (batch == null) throw new IOException("missing disk batch");
-                    if (batch.length > maxBytes - bytes) break;
-                    result.add(batch); bytes += batch.length;
-                }
-                return List.copyOf(result);
+                int count = (int) Math.min(128L, highWatermark - from);
+                return disk.readRange(from, count, Math.min(MAX_RANGE_BYTES, maxBytes));
             }, IPC_TIMEOUT_MS);
         }
 
