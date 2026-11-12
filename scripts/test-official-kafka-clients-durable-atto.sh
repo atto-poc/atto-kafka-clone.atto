@@ -138,7 +138,7 @@ verify_generation_frames() {
   test ! -L "$ledger"
   local bytes
   bytes="$(wc -c < "$ledger")"
-  if (( bytes != expected * 16 )); then
+  if (( bytes != (expected + 1) * 16 )); then
     echo "DURABLE_SUPERVISOR_GENERATION=FAIL expected=$expected size=$bytes" >&2
     return 1
   fi
