@@ -1,3 +1,4 @@
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -70,7 +71,7 @@ public final class KafkaAttoTcpBridge {
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
     static final class Disk implements AutoCloseable {
         private final Process process;
-        private final BufferedReader in;
+        private final BufferedInputStream in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
         private String activationToken;
@@ -84,7 +85,7 @@ public final class KafkaAttoTcpBridge {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             process = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-            in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
+            in = new BufferedInputStream(process.getInputStream());
             out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
             try {
                 String greeting = line();
@@ -211,8 +212,8 @@ public final class KafkaAttoTcpBridge {
                     || maxBytes < 0 || maxBytes > MAX_RANGE_BYTES)
                 throw new IOException("invalid durable range request");
             try {
-                write("READ_RANGE " + activationToken + " " + from + " " + limit + " " + maxBytes);
-                String prefix = "RANGE " + activationToken + " ";
+                write("READ_RANGE_BIN " + activationToken + " " + from + " " + limit + " " + maxBytes);
+                String prefix = "RANGE_BIN " + activationToken + " ";
                 String header = line();
                 if (!header.startsWith(prefix))
                     throw new IOException("missing fenced range header");
@@ -224,32 +225,31 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("range exceeds authorized request");
                 ArrayList<byte[]> result = new ArrayList<>(count);
                 int used = 0;
-                String recordPrefix = "BATCH " + activationToken + " ";
                 for (int i = 0; i < count; i++) {
-                    String reply = line();
-                    if (!reply.startsWith(recordPrefix))
-                        throw new IOException("stale or malformed range record");
-                    String hex = reply.substring(recordPrefix.length());
-                    if (hex.length() < 122 || hex.length() > 2 * MAX_GUEST_BATCH
-                            || (hex.length() & 1) != 0)
-                        throw new IOException("invalid range batch length");
-                    byte[] batch;
-                    try { batch = HEX.parseHex(hex); }
-                    catch (IllegalArgumentException invalid) {
-                        throw new IOException("invalid range batch hex", invalid);
-                    }
-                    if (batch.length > maxBytes - used)
-                        throw new IOException("range byte budget exceeded");
+                    // Read the four-byte binary length and payload from the
+                    // SAME buffered input as the ASCII header. Mixing a Reader
+                    // and InputStream would allow read-ahead to desynchronize
+                    // responses under back-to-back Fetch requests.
+                    byte[] lengthBytes = in.readNBytes(4);
+                    if (lengthBytes.length != 4)
+                        throw new IOException("truncated binary range length");
+                    int length = ByteBuffer.wrap(lengthBytes).order(ByteOrder.BIG_ENDIAN).getInt();
+                    if (length < 61 || length > MAX_GUEST_BATCH
+                            || length > maxBytes - used)
+                        throw new IOException("invalid bounded binary batch length");
+                    byte[] batch = in.readNBytes(length);
+                    if (batch.length != length)
+                        throw new IOException("truncated binary batch");
                     List<KafkaWire.Batch> validated = KafkaWire.parseBatches(batch);
                     if (validated.size() != 1 || validated.get(0).baseOffset() != from + i
                             || validated.get(0).recordCount() != 1
                             || validated.get(0).lastOffsetDelta() != 0)
                         throw new IOException("range record offset or framing mismatch");
-                    used += batch.length;
+                    used += length;
                     result.add(batch);
                 }
-                if (!("END_RANGE " + activationToken).equals(line()))
-                    throw new IOException("missing fenced range terminator");
+                if (!("END_RANGE_BIN " + activationToken).equals(line()))
+                    throw new IOException("missing fenced binary range terminator");
                 return List.copyOf(result);
             } catch (IOException error) {
                 close();
