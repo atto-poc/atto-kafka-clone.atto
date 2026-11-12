@@ -90,6 +90,18 @@ fn symlink_epoch_file_is_rejected_without_modifying_target() {
     assert_eq!(fs::read(&target).unwrap(), b"KEEP");
 }
 #[test]
+fn zero_length_epoch_file_after_activation_never_reuses_generation() {
+    let scratch = Scratch::new();
+    let mut ledger = EpochLedger::open(&scratch.0, 0, false).unwrap();
+    assert_eq!(ledger.advance().unwrap(), 1);
+    drop(ledger);
+    let path = scratch.0.join(".supervisor_epoch");
+    fs::write(&path, &[]).unwrap();
+    assert!(EpochLedger::open(&scratch.0, 0, false).is_err(),
+        "truncation to empty cannot be mistaken for a brand-new ledger");
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+}
+#[test]
 fn malformed_checkpoint_file_is_not_accepted_after_empty_write() {
     let scratch = Scratch::new();
     let path = scratch.0.join(".supervisor_epoch");
