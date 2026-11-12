@@ -38,6 +38,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class KafkaAttoTcpBridge {
     private static final int MAX_CLIENTS = 16;
+    // At least the 100k-offset experimental ceiling plus metadata/fetch traffic.
+    // Never silently close a healthy producer at exactly 10k requests.
+    private static final int MAX_REQUESTS_PER_CONNECTION = 200_000;
     private static final int MAX_GUEST_BATCH = 64 * 1024;
     private static final int MAX_LOG_BYTES = 8 * 1024 * 1024;
     private static final int MAX_RECORDS = 4096;
@@ -462,7 +465,7 @@ public final class KafkaAttoTcpBridge {
     private static void serveClient(Socket socket, Guest guest, int port) {
         try (Socket client = socket) {
             client.setSoTimeout(8_000);
-            for (int n = 0; n < 10_000; n++) {
+            for (int n = 0; n < MAX_REQUESTS_PER_CONNECTION; n++) {
                 byte[] frame = KafkaWire.readFrame(client.getInputStream());
                 if (frame == null) return;
                 byte[] response = handle(KafkaWire.decodeRequest(frame), guest, port);
@@ -471,6 +474,7 @@ public final class KafkaAttoTcpBridge {
                     client.getOutputStream().flush();
                 }
             }
+            System.err.println("Kafka client reached bounded request quota; closing connection");
         } catch (IOException rejected) {
             System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName()
                     + " reason=" + String.valueOf(rejected.getMessage()));
