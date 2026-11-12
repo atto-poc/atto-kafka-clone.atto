@@ -319,7 +319,7 @@ fn corrupt_torn_or_missing_supervisor_epoch_ledger_refuses_ready() {
         drop(owner);
         let ledger = scratch.log().join(".supervisor_epoch");
         let bytes = fs::read(&ledger).unwrap();
-        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes.len(), 32);
         match state {
             "corrupt" => {
                 let mut altered = bytes.clone(); altered[7] ^= 0x40;
