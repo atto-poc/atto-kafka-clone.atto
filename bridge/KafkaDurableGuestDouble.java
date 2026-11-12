@@ -18,6 +18,7 @@ public final class KafkaDurableGuestDouble {
         long offset = 0;
         boolean sealed = false;
         boolean pending = false;
+        String activationToken = null;
         output.println("BOOTSTRAP");
         for (String line; (line = input.readLine()) != null;) {
             if (!sealed) {
@@ -31,7 +32,14 @@ public final class KafkaDurableGuestDouble {
                 if (step != 0) {
                     offset += step;
                     output.println("RESTORED");
-                } else if ("SEAL".equals(line)) {
+                } else if ("BIND".equals(line) && activationToken == null) {
+                    String received = input.readLine();
+                    if (received == null || !received.matches("[0-9a-f]{32}")) {
+                        output.println("ERR"); return;
+                    }
+                    activationToken = received;
+                    output.println("BOUND");
+                } else if ("SEAL".equals(line) && activationToken != null) {
                     sealed = true;
                     output.println("SEALED");
                     output.println("READY");
@@ -50,7 +58,9 @@ public final class KafkaDurableGuestDouble {
                 output.println(offset);
                 output.println("early-ack".equals(mode) ? "APPENDED" : "PREPARED");
             } else if ("COMMIT".equals(line) && pending) {
-                if ("refuse-commit".equals(mode)) {
+                String token = input.readLine();
+                if (token == null || !token.equals(activationToken) ||
+                        "refuse-commit".equals(mode)) {
                     output.println("ERR"); return;
                 }
                 pending = false;
