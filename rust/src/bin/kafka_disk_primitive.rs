@@ -1,8 +1,11 @@
 //! Restricted disk syscall primitive for the real Atto partition actor.
 //! HOST SIDE: rust process owns file handles only; it cannot allocate offsets,
 //! commit actor state, synthesize Kafka ACKs, or listen on the network.
-//! Protocol: RECOVERED <next> <epoch>; APPEND offset epoch hex -> SYNCED offset;
-//! READ offset -> BATCH hex | END; QUIT -> BYE.
+//! Protocol: RECOVERED next epoch; FENCE session -> FENCED session;
+//! APPEND session offset epoch hex -> SYNCED session offset;
+//! READ session offset -> BATCH session hex | END; QUIT session -> BYE.
+//! Session is a per-activation 128-bit token supplied by the trusted
+//! supervisor. The OS writer lock remains the process-level exclusion gate.
 //! An OS writer lease is held until process death. Caller MUST be sole trusted
 //! supervisor, and the data directory MUST be private, not attacker writable.
 use atto_kafka_wire_oracle::durable::{Ack, Config, Log};
@@ -98,33 +101,56 @@ fn run() -> io::Result<()> {
     let input = io::stdin();
     let mut input = BufReader::new(input.lock());
     let mut buffer = String::new();
+    let mut session: Option<String> = None;
     loop {
         let bytes = bounded_command(&mut input, &mut buffer)?;
         if bytes == 0 { return Ok(()); } // EOF = supervisor death or shutdown
         let command = buffer.trim_end_matches('\n');
-        if command == "QUIT" {
-            writeln!(output, "BYE")?; output.flush()?;
-            return Ok(());
-        }
         let pieces: Vec<&str> = command.split(' ').collect();
         match pieces.as_slice() {
-            ["APPEND", offset, epoch, hex] => {
+            ["FENCE", token] if session.is_none() => {
+                if token.len() != 32 || !token.bytes().all(|c|
+                    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                    return Err(invalid("invalid activation token"));
+                }
+                session = Some((*token).to_owned());
+                writeln!(output, "FENCED {token}")?;
+            }
+            ["QUIT", token] => {
+                if session.as_deref() != Some(*token) {
+                    return Err(invalid("stale activation QUIT"));
+                }
+                writeln!(output, "BYE")?; output.flush()?;
+                return Ok(());
+            }
+            ["APPEND", token, offset, epoch, hex] => {
+                if session.as_deref() != Some(*token) {
+                    return Err(invalid("stale activation APPEND"));
+                }
                 let offset = offset.parse::<u64>().map_err(|_| invalid("actor offset"))?;
                 let epoch = epoch.parse::<u64>().map_err(|_| invalid("actor epoch"))?;
                 if offset >= 100_000 { return Err(invalid("actor offset quota")); }
                 let record = decode(hex)?;
                 let r = log.append(offset, epoch, &record, Ack::Fsync)?;
                 if !r.fsynced || r.offset != offset { return Err(invalid("fsync receipt failure")); }
-                writeln!(output, "SYNCED {offset}")?;
+                writeln!(output, "SYNCED {token} {offset}")?;
             }
-            ["READ", offset] => {
+            ["READ", token, offset] => {
+                if session.as_deref() != Some(*token) {
+                    return Err(invalid("stale activation READ"));
+                }
                 let offset = offset.parse::<u64>().map_err(|_| invalid("read offset"))?;
                 let records = log.read_from(offset, 1, 65536)?;
                 if let Some(batch) = records.first() {
-                    writeln!(output, "BATCH {}", encode(batch))?;
+                    writeln!(output, "BATCH {token} {}", encode(batch))?;
                 } else { writeln!(output, "END")?; }
             }
-            ["WATERMARK"] => { writeln!(output, "NEXT {}", log.next_offset())?; }
+            ["WATERMARK", token] => {
+                if session.as_deref() != Some(*token) {
+                    return Err(invalid("stale activation WATERMARK"));
+                }
+                writeln!(output, "NEXT {token} {}", log.next_offset())?;
+            }
             _ => return Err(invalid("unknown storage IPC command")),
         }
         output.flush()?;
