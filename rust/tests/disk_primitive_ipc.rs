@@ -309,6 +309,23 @@ fn stale_generation_is_rejected_even_with_current_session_token() {
     assert_eq!(replacement.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
 }
 #[test]
+fn lost_epoch_after_zero_record_activation_does_not_restart_at_generation_one() {
+    let scratch = Scratch::new();
+    let mut original = Server::start(&scratch.log());
+    assert_eq!(original.line(), "RECOVERED 0 0");
+    assert_eq!(original.generation, 1);
+    original.child.kill().unwrap(); original.child.wait().unwrap();
+    drop(original);
+    let ledger = scratch.log().join(".supervisor_epoch");
+    assert_eq!(fs::metadata(&ledger).unwrap().len(), 32);
+    fs::remove_file(&ledger).unwrap();
+    let mut replacement = Server::start(&scratch.log());
+    assert_eq!(replacement.line(), "",
+        "initialized partition missing an epoch must not announce RECOVERED");
+    assert!(!replacement.child.wait().unwrap().success());
+    assert!(!ledger.exists(), "do not silently reconstruct missing ledger");
+}
+#[test]
 fn corrupt_torn_or_missing_supervisor_epoch_ledger_refuses_ready() {
     for state in ["corrupt", "torn", "missing"] {
         let scratch = Scratch::new();
