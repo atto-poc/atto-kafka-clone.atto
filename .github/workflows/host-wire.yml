@@ -42,6 +42,15 @@ jobs:
           echo "BRIDGE_SHA=$(git hash-object bridge/KafkaWire.java)"
           echo "ATTO_FIXTURE_SHA=$(git hash-object guest/partition_actor_smoke.atto)"
           echo "ATTO_GUEST=NOT_EXECUTED"
+      - name: Pin Kafka native LLVM fixture bytes and shell syntax (HOST ONLY)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/test-kafka-llvm-scalar.sh
+          test "$(git hash-object guest/kafka_partition_scalar_native.atto)" = "326e983d7dc8d64e9723e934fb3ab6bff35bd8a2"
+          test "$(git hash-object guest/kafka_partition_actor_native.atto)" = "6a27546fd963444bb26f71de501be4a4ca1278f3"
+          echo "KAFKA_LLVM_SCALAR_AND_ACTOR_SOURCE_BLOBS=PINNED"
+          echo "KAFKA_LLVM_NATIVE_GUEST=NOT_EXECUTED_BY_HOST_WIRE_GATE"
       - name: Compile and run host-only protocol tests
         shell: bash
         run: bash scripts/test-host-wire.sh
