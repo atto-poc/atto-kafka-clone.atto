@@ -76,7 +76,7 @@ fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
     log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
-    log.append(1, 1, &batch(1), Ack::Fsync).unwrap();
+    log.append(1, 1, &batch(1), Ack::Write).unwrap();
     drop(log);
     let file = segments(&root, ".log").pop().unwrap();
     let data = fs::read(&file).unwrap();
