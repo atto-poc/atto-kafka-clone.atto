@@ -4,7 +4,7 @@ SEAL
 APPEND
 616263
 COMMIT
-ffffffffffffffffffffffffffffffff
+0123456789abcdef0123456789abcdef:40
 WATERMARK
 COMMIT
 0123456789abcdef0123456789abcdef:41
