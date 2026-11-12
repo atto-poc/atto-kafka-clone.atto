@@ -104,8 +104,15 @@ impl Server {
             assert!(used <= budget);
             let mut payload = vec![0u8; n];
             self.output.read_exact(&mut payload).unwrap();
+            // Same fixed-table hex reconstruction as the production Rust
+            // test oracle. Do not use format! per byte: that benchmarks the
+            // test harness's formatting allocations, not IPC throughput.
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
             let mut hex = String::with_capacity(2 * n);
-            for byte in payload { hex.push_str(&format!("{byte:02x}")); }
+            for byte in payload {
+                hex.push(DIGITS[(byte >> 4) as usize] as char);
+                hex.push(DIGITS[(byte & 15) as usize] as char);
+            }
             result.push(hex);
         }
         assert_eq!(self.line(), format!("END_RANGE_BIN {}", self.token));
