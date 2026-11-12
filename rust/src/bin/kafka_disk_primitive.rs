@@ -183,6 +183,26 @@ fn run() -> io::Result<()> {
                     writeln!(output, "BATCH {token} {}", encode(batch))?;
                 } else { writeln!(output, "END")?; }
             }
+            // A single bounded, activation-fenced read replaces up to 128
+            // individual process IPC flushes. All records are CRC-validated
+            // by Log::read_from before even the header is emitted.
+            ["READ_RANGE", token, offset, records, budget] => {
+                if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
+                    return Err(invalid("stale activation READ_RANGE"));
+                }
+                let offset = offset.parse::<u64>().map_err(|_| invalid("range offset"))?;
+                let records = records.parse::<usize>().map_err(|_| invalid("range record count"))?;
+                let budget = budget.parse::<usize>().map_err(|_| invalid("range byte budget"))?;
+                if records > 128 || budget > 8 * 1024 * 1024 {
+                    return Err(invalid("range quota exceeded"));
+                }
+                let batches = log.read_from(offset, records, budget)?;
+                writeln!(output, "RANGE {token} {}", batches.len())?;
+                for batch in batches {
+                    writeln!(output, "BATCH {token} {}", encode(&batch))?;
+                }
+                writeln!(output, "END_RANGE {token}")?;
+            }
             ["WATERMARK", token] => {
                 if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation WATERMARK"));
