@@ -104,6 +104,15 @@ fn validate(header: &[u8; HEADER], batch: &[u8], offset: u64, epoch: u64) -> io:
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ack { Write, Fsync }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultPoint { None, AfterSegmentSync, BeforeAckCheckpoint, AfterAckCheckpoint }
+impl FaultPoint {
+    fn at(self, point: Self) -> io::Result<()> {
+        if self == point {
+            Err(io::Error::other("injected storage barrier failure (debug tests only)"))
+        } else { Ok(()) }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub max_batch_bytes: usize,
@@ -253,6 +262,24 @@ impl Log {
     pub fn segment_count(&self) -> usize { self.segments.len() }
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn append(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack) -> io::Result<Receipt> {
+        self.append_inner(offset, epoch, batch, ack, FaultPoint::None)
+    }
+    /// Debug-only deterministic power-interruption proxy. It injects an I/O
+    /// error between logical durability barriers; it is NOT a real power cut.
+    #[cfg(debug_assertions)]
+    pub fn append_test_fault(&mut self, offset: u64, epoch: u64, batch: &[u8],
+        ack: Ack, phase: &str) -> io::Result<Receipt> {
+        let point = match phase {
+            "after_segment_sync" => FaultPoint::AfterSegmentSync,
+            "before_ack_checkpoint" => FaultPoint::BeforeAckCheckpoint,
+            "after_ack_checkpoint" => FaultPoint::AfterAckCheckpoint,
+            _ => return Err(bad("unknown debug fault phase")),
+        };
+        if ack != Ack::Fsync { return Err(bad("test faults require fsync ack")); }
+        self.append_inner(offset, epoch, batch, ack, point)
+    }
+    fn append_inner(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack,
+        fault: FaultPoint) -> io::Result<Receipt> {
         if self.poisoned { return Err(fence("poisoned; restart and recover")); }
         if offset != self.next || offset > i64::MAX as u64 || epoch < self.epoch {
             return Err(bad("stale, duplicate or gapped actor offset/epoch"));
@@ -284,7 +311,10 @@ impl Log {
             if file.metadata()?.len() != seg.bytes { return Err(fence("concurrent file modification")); }
             file.write_all(&head)?;
             file.write_all(batch)?;
-            if ack == Ack::Fsync { file.sync_data()?; }
+            if ack == Ack::Fsync {
+                file.sync_data()?;
+                fault.at(FaultPoint::AfterSegmentSync)?;
+            }
             let mut index = OpenOptions::new().append(true).open(idxpath)?;
             if index.metadata()?.len() != (seg.end - seg.base) * 16 {
                 return Err(fence("concurrent index modification"));
@@ -293,9 +323,11 @@ impl Log {
             index.write_all(&seg.bytes.to_be_bytes())?;
             if ack == Ack::Fsync {
                 index.sync_data()?;
+                fault.at(FaultPoint::BeforeAckCheckpoint)?;
                 // This barrier follows log+index fsync. It MUST complete
                 // before the actor can receive a successful SYNCED receipt.
                 persist_ack(&self.root, offset + 1, epoch)?;
+                fault.at(FaultPoint::AfterAckCheckpoint)?;
             }
             Ok(())
         })();
