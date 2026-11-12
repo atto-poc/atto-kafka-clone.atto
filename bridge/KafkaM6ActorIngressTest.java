@@ -65,6 +65,17 @@ public final class KafkaM6ActorIngressTest {
                     });
             try {
                 actor41.ready().get(5, TimeUnit.SECONDS);
+                // A single epoch MUST NOT be assigned to two independent
+                // ActorCells, even when the first owner is idle.
+                require(!gate.physicallyQuiescent(),
+                        "idle actor lifetime still claims partition");
+                try {
+                    supervisor.<String>spawnStorageBoundActorHost(gate, first,
+                            IsolatePolicy.developer(), context -> (message, self) -> { });
+                    throw new AssertionError("duplicate same-generation actor owner admitted");
+                } catch (SecurityException duplicateRejected) {
+                    // Expected: actor identity is a lifetime-exclusive claim.
+                }
                 actor41.send("HOLD");
                 require(started.await(5, TimeUnit.SECONDS),
                         "actual ActorCell must physically execute mailbox turn");
@@ -84,10 +95,13 @@ public final class KafkaM6ActorIngressTest {
                 }
 
                 unblock.countDown();
-                for (int attempt = 0; attempt < 200 && !gate.physicallyQuiescent(); attempt++)
-                    Thread.sleep(10);
+                // Revocation does not mean retirement. Explicitly stop and
+                // await real physical ActorCell finalization before takeover.
+                actor41.cancel();
+                require(actor41.awaitTermination(5, TimeUnit.SECONDS),
+                        "old ActorCell must finalize before replacement");
                 require(gate.physicallyQuiescent(),
-                        "revoked actor must physically end before replacement");
+                        "revoked actor lifetime must release its partition");
                 firstDisk.close(); // wait for actual helper process death before new writer lease
 
                 try (KafkaAttoTcpBridge.Disk secondDisk =
@@ -113,7 +127,11 @@ public final class KafkaM6ActorIngressTest {
                                 "replacement must receive its own mailbox message");
                         require(currentMutations.get() == 1, "replacement state changed once");
                         require(staleMutations.get() == 0, "old state never mutated after takeover");
-                    } finally { actor42.cancel(); }
+                    } finally {
+                        actor42.cancel();
+                        require(actor42.awaitTermination(5, TimeUnit.SECONDS),
+                                "replacement actor must retire before storage closes");
+                    }
                 }
             } finally {
                 unblock.countDown();
@@ -121,6 +139,7 @@ public final class KafkaM6ActorIngressTest {
             }
         }
         System.out.println("KAFKA_M6_REAL_ACTORCELL_RUST_FSYNC_TAKEOVER=EXECUTED_PASS "
-                + "old_stale_mail=0 replacement_mail=1 fsync_ambiguous_record=RECOVERED");
+                + "old_stale_mail=0 replacement_mail=1 fsync_ambiguous_record=RECOVERED "
+                + "duplicate_actor_owner=REJECTED lifetime_finalization=VERIFIED");
     }
 }
