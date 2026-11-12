@@ -20,6 +20,7 @@ define actor KafkaDurablePartitionActor as
   let bool token_bound = false;
   let bool awaiting_bind_token = false;
   let bool awaiting_commit_token = false;
+  let bool revoked = false;
 
   on_start(): void {
     return;
@@ -76,13 +77,37 @@ define actor KafkaDurablePartitionActor as
     fi
     if self.awaiting_commit_token; do
       self.awaiting_commit_token = false;
-      if !self.append_pending || mail.value != self.activation_token; do
+      if self.revoked || !self.append_pending || mail.value != self.activation_token; do
         self.send("ERR");
         return;
       fi
       self.next_offset = self.next_offset + 1;
       self.append_pending = false;
       self.send("APPENDED");
+      return;
+    fi
+    if mail.value == "REVOKE"; do
+      // Trusted runtime-only stdin bridge. Revocation is terminal for this
+      // activation and clears all tentative actor-owned commit authority.
+      self.revoked = true;
+      self.append_pending = false;
+      self.expecting_batch = false;
+      self.awaiting_commit_token = false;
+      self.send("REVOKED");
+      return;
+    fi
+    if self.revoked; do
+      if mail.value == "COMMIT"; do
+        // Consume the required second protocol line, then reject its token.
+        self.awaiting_commit_token = true;
+        return;
+      fi
+      if mail.value == "WATERMARK"; do
+        stdio.println(self.next_offset);
+        self.send("WATERMARK");
+        return;
+      fi
+      self.send("ERR");
       return;
     fi
     if self.expecting_batch; do
@@ -159,7 +184,7 @@ pub async routine main(): void {
       worker.send(token.unwrap());
     elseif op == "RESTORE_1000" || op == "RESTORE_100" ||
       op == "RESTORE_10" || op == "RESTORE_1" || op == "SEAL" ||
-      op == "WATERMARK"; do
+      op == "WATERMARK" || op == "REVOKE"; do
       worker.send(op);
     else
       worker.send("STOP");
