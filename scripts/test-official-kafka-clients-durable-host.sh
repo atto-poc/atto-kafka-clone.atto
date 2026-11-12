@@ -31,9 +31,10 @@ javac --release 21 -d "$tmp/classes" \
 javac --release 21 -cp "$tmp/classes:$(cat "$tmp/deps.txt")" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientContractTest.java"
 start() {
+  local mode="$1"
   java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
     --durable "$tmp/data/partition" "$disk" -- \
-    java -cp "$tmp/classes" KafkaDurableGuestDouble \
+    java -cp "$tmp/classes" KafkaDurableGuestDouble "$mode" \
     > "$tmp/bridge.out" 2> "$tmp/bridge.err" &
   pid="$!"
   for ((i=0; i<200; i++)); do
@@ -50,14 +51,32 @@ start() {
   return 1
 }
 cp="$tmp/classes:$(cat "$tmp/deps.txt")"
-start
+start normal
 java -cp "$cp" KafkaOfficialClientContractTest --produce-only --port "$port" 128
 kill -KILL "$pid"
 wait "$pid" 2>/dev/null || true
 pid=""
 sleep 0.5
-start
+start normal
 java -cp "$cp" KafkaOfficialClientContractTest --consume-only --port "$port" 128
 java -cp "$cp" KafkaOfficialClientContractTest --produce-from 128 --port "$port" 32
 java -cp "$cp" KafkaOfficialClientContractTest --consume-from 128 --port "$port" 32
 echo "HOST_ONLY_DURABLE_KAFKA_RESTART=PASS 160_records ATTO_GUEST=NOT_EXECUTED"
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null || true
+pid=""
+sleep 0.5
+start early-ack
+if java -cp "$cp" KafkaOfficialClientContractTest --produce-from 160 --port "$port" 1 \
+     > "$tmp/early-ack.out" 2> "$tmp/early-ack.err"; then
+  echo "HOST_ONLY_EARLY_ACTOR_ACK_UNEXPECTEDLY_SUCCEEDED" >&2
+  exit 1
+fi
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null || true
+pid=""
+sleep 0.5
+start normal
+java -cp "$cp" KafkaOfficialClientContractTest --produce-from 160 --port "$port" 1
+java -cp "$cp" KafkaOfficialClientContractTest --consume-from 160 --port "$port" 1
+echo "HOST_ONLY_PREMATURE_ACK_REJECTED=PASS no_persisted_phantom_offset ATTO_GUEST=NOT_EXECUTED"
