@@ -31,7 +31,7 @@ fn generation_survives_zero_write_restart_and_increases_monotonically() {
     drop(two);
     let mut three = EpochLedger::open(&scratch.0, 0, false).unwrap();
     assert_eq!(three.advance().unwrap(), 3);
-    assert_eq!(fs::metadata(scratch.0.join(".supervisor_epoch")).unwrap().len(), 48);
+    assert_eq!(fs::metadata(scratch.0.join(".supervisor_epoch")).unwrap().len(), 64);
 }
 #[test]
 fn cannot_restore_epoch_from_less_than_last_durable_record_epoch() {
