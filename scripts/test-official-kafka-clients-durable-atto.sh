@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiler-backed Atto guest, real Kafka Java clients, Rust fsync, forced restart.
 # Not a host-only actor double. CI must execute against an exact pinned compiler tree.
-set -euo pipefail
+set -Eeuo pipefail
 if (( $# < 1 || $# > 4 )); then
   echo "usage: $0 /absolute/oreslang-source.java [PORT=19092] [FIRST=1000] [SECOND=1000]" >&2
   exit 64
@@ -41,6 +41,25 @@ echo "COMPILER_SOURCE_TREE=$(git -C "$compiler" rev-parse 'HEAD^{tree}')"
 echo "RUST_TOOLCHAIN=$(rustc --version)"
 tmp="$(mktemp -d)"
 pid=""
+# Failure receipt: a client-side disconnect alone is NOT enough to diagnose
+# whether the actor, disk primitive, or TCP bridge rejected the append.
+diagnose_failure() {
+  local rc=$?
+  echo "ATK3_REAL_KAFKA_FAILURE=YES exit=$rc" >&2
+  echo "ATK3_GUEST_MODE=REAL_COMPILED_ATTO" >&2
+  if [[ -f "$tmp/server.err" ]]; then
+    echo "ATK3_SERVER_STDERR_TAIL_BEGIN" >&2
+    tail -n 120 "$tmp/server.err" >&2 || true
+    echo "ATK3_SERVER_STDERR_TAIL_END" >&2
+  fi
+  if [[ -f "$tmp/server.out" ]]; then
+    echo "ATK3_SERVER_STDOUT_TAIL_BEGIN" >&2
+    tail -n 30 "$tmp/server.out" >&2 || true
+    echo "ATK3_SERVER_STDOUT_TAIL_END" >&2
+  fi
+  exit "$rc"
+}
+trap diagnose_failure ERR
 cleanup() {
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   rm -rf "$tmp"
