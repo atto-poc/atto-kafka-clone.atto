@@ -58,8 +58,13 @@ public final class KafkaAttoTcpBridge {
         CommitGuard beginIo();
         @Override void close();
     }
-    /** Synchronous authority check; callback may only enqueue, never block. */
-    interface CommitGuard { boolean enqueueCommit(Runnable enqueueOnly); }
+    /** The fsync physical loan stays live until this scope closes. */
+    interface CommitGuard extends AutoCloseable {
+        boolean enqueueCommit(Runnable enqueueOnly);
+        /** Mandatory second fence when a queued callback actually runs. */
+        boolean dispatchIfCurrent(Runnable actorIngressOnly);
+        @Override void close();
+    }
 
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
     static final class Disk implements AutoCloseable {
@@ -341,25 +346,44 @@ public final class KafkaAttoTcpBridge {
                 } else {
                     if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
                     CommitGuard ticket = supervisorHooks == null ? null : supervisorHooks.beginIo();
-                    disk.append(offset, batch); // fsync must succeed before COMMIT is sent
-                    if (closed.get() || Thread.currentThread().isInterrupted())
-                        throw new IOException("activation cancelled before actor COMMIT");
-                    if (ticket == null) {
-                        // Clearly labeled M3 host-only legacy admission path.
-                        write("COMMIT");
-                        write(disk.authority());
-                    } else {
-                        boolean enqueued = ticket.enqueueCommit(() -> commitPublisher.execute(() -> {
-                            try {
-                                if (closed.get()) return;
-                                write("COMMIT");
-                                write(disk.authority());
-                            } catch (IOException failure) { close(); }
-                        }));
-                        if (!enqueued) throw new IOException("stale supervisor fsync completion denied");
+                    try {
+                        disk.append(offset, batch); // fsync must succeed before COMMIT is sent
+                        if (closed.get() || Thread.currentThread().isInterrupted())
+                            throw new IOException("activation cancelled before actor COMMIT");
+                        if (ticket == null) {
+                            // Explicit legacy host-only double, no runtime ticket.
+                            write("COMMIT");
+                            write(disk.authority());
+                        } else {
+                            boolean enqueued = ticket.enqueueCommit(
+                                    () -> commitPublisher.execute(() -> {
+                                try {
+                                    // Enqueue-time authority is insufficient:
+                                    // recheck on the physical executor thread.
+                                    boolean dispatched = ticket.dispatchIfCurrent(() -> {
+                                        if (closed.get()) return;
+                                        try {
+                                            write("COMMIT");
+                                            write(disk.authority());
+                                        } catch (IOException failure) {
+                                            throw new java.io.UncheckedIOException(failure);
+                                        }
+                                    });
+                                    if (!dispatched) close(); // stale: never write actor ingress
+                                } catch (RuntimeException failure) {
+                                    close(); // ambiguous command path is fail closed
+                                }
+                            }));
+                            if (!enqueued)
+                                throw new IOException("stale supervisor fsync completion denied");
+                        }
+                        if (!"APPENDED".equals(line()) || closed.get())
+                            throw new IOException("Atto actor did not commit after durable fsync");
+                    } finally {
+                        // Must release physical I/O even on timeout/failure,
+                        // after disk and actor COMMIT receipt processing.
+                        if (ticket != null) ticket.close();
                     }
-                    if (!"APPENDED".equals(line()) || closed.get())
-                        throw new IOException("Atto actor did not commit after durable fsync");
                 }
                 expectedNextOffset++; // continuity witness, not an allocator
                 admittedBytes += batch.length;
