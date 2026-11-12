@@ -118,6 +118,19 @@ fn a_partially_written_tail_is_truncated_to_last_valid_ack() {
     assert_eq!(recovered.command("READ 0"), format!("BATCH {}", hex(0)));
     assert_eq!(fs::metadata(entry).unwrap().len(), before);
 }
+#[cfg(unix)]
+#[test]
+fn symlinked_writer_lock_is_denied_without_touching_target() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new();
+    let target = scratch.0.join("protected-data");
+    fs::write(&target, b"KEEP").unwrap();
+    symlink(&target, scratch.0.join("partition.writer.lock")).unwrap();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "");
+    assert!(!server.child.wait().unwrap().success());
+    assert_eq!(fs::read(target).unwrap(), b"KEEP");
+}
 #[test]
 fn malformed_request_never_yields_synced_receipt() {
     let scratch = Scratch::new();
