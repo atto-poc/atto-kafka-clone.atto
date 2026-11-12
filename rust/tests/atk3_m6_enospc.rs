@@ -188,7 +188,10 @@ fn actual_kernel_enospc_torn_payload_never_acknowledged_or_silently_truncated() 
 #[test]
 fn actual_kernel_enospc_on_segment_rotation_preserves_prior_fsynced_records() {
     let test = Scratch::new();
-    let cfg = Config { max_batch_bytes: 256, max_segment_bytes: 320,
+    // Exactly ONE record fits per segment. The next actor append is
+    // guaranteed to hit rotate(), rather than reusing spare room.
+    let step = (32 + record(0).len()) as u64;
+    let cfg = Config { max_batch_bytes: record(0).len(), max_segment_bytes: step,
         max_total_bytes: 32*1024, max_segments: 128 };
     let mut log = Log::open(test.partition(), cfg).unwrap();
     log.activate_epoch(1).unwrap();
