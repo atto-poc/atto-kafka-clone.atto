@@ -7,7 +7,7 @@
 // Startup: BOOTSTRAP; host verifies/reconstructs native WAL, then RESTORE_*
 // tokens, SEAL -> SEALED + READY. Host must not bind TCP before READY.
 // APPEND + opaque hex -> actor prints candidate offset + PREPARED.
-// Host performs fsync with that actor offset, THEN sends COMMIT to actor.
+// Host performs fsync with that actor offset AND activation token, THEN sends COMMIT + token to actor.
 // Only actor COMMIT emits APPENDED. Errors/timeout must kill and fence guest.
 // WATERMARK -> actor prints committed next_offset followed by WATERMARK.
 // There is no in-memory record array or host-supplied Kafka ACK.
@@ -16,6 +16,10 @@ define actor KafkaDurablePartitionActor as
   let bool restoring = true;
   let bool expecting_batch = false;
   let bool append_pending = false;
+  let string activation_token = "";
+  let bool token_bound = false;
+  let bool awaiting_bind_token = false;
+  let bool awaiting_commit_token = false;
 
   on_start(): void {
     return;
@@ -23,6 +27,21 @@ define actor KafkaDurablePartitionActor as
 
   receive(ActorMail<string> mail): void {
     if self.restoring; do
+      if self.awaiting_bind_token; do
+        self.activation_token = mail.value;
+        self.token_bound = true;
+        self.awaiting_bind_token = false;
+        self.send("BOUND");
+        return;
+      fi
+      if mail.value == "BIND"; do
+        if self.token_bound; do
+          self.send("ERR");
+          return;
+        fi
+        self.awaiting_bind_token = true;
+        return;
+      fi
       if mail.value == "RESTORE_1000"; do
         self.next_offset = self.next_offset + 1000;
         self.send("RESTORED");
@@ -44,11 +63,26 @@ define actor KafkaDurablePartitionActor as
         return;
       fi
       if mail.value == "SEAL"; do
+        if !self.token_bound; do
+          self.send("ERR");
+          return;
+        fi
         self.restoring = false;
         self.send("SEALED");
         return;
       fi
       self.send("ERR");
+      return;
+    fi
+    if self.awaiting_commit_token; do
+      self.awaiting_commit_token = false;
+      if !self.append_pending || mail.value != self.activation_token; do
+        self.send("ERR");
+        return;
+      fi
+      self.next_offset = self.next_offset + 1;
+      self.append_pending = false;
+      self.send("APPENDED");
       return;
     fi
     if self.expecting_batch; do
@@ -73,10 +107,9 @@ define actor KafkaDurablePartitionActor as
         self.send("ERR");
         return;
       fi
-      // Only called after the native primitive confirmed fsync.
-      self.next_offset = self.next_offset + 1;
-      self.append_pending = false;
-      self.send("APPENDED");
+      // The actor alone authorizes COMMIT. The token must match the exact
+      // activation bound before READY, not merely an old fsync offset.
+      self.awaiting_commit_token = true;
       return;
     fi
     if mail.value == "WATERMARK"; do
@@ -115,9 +148,18 @@ pub async routine main(): void {
       fi
       worker.send("APPEND");
       worker.send(batch.unwrap());
+    elseif op == "BIND" || op == "COMMIT"; do
+      val Option<string> token = stdio.stdin.read_line();
+      if token.is_none(); do
+        worker.send("STOP");
+        await worker.get_done();
+        return;
+      fi
+      worker.send(op);
+      worker.send(token.unwrap());
     elseif op == "RESTORE_1000" || op == "RESTORE_100" ||
       op == "RESTORE_10" || op == "RESTORE_1" || op == "SEAL" ||
-      op == "COMMIT" || op == "WATERMARK"; do
+      op == "WATERMARK"; do
       worker.send(op);
     else
       worker.send("STOP");
