@@ -21,6 +21,7 @@ define actor KafkaDurablePartitionActor as
   let bool awaiting_bind_token = false;
   let bool awaiting_commit_token = false;
   let bool revoked = false;
+  let bool drop_revoked_batch = false;
 
   on_start(): void {
     return;
@@ -96,7 +97,18 @@ define actor KafkaDurablePartitionActor as
       self.send("REVOKED");
       return;
     fi
+    if self.drop_revoked_batch; do
+      self.drop_revoked_batch = false;
+      self.send("ERR");
+      return;
+    fi
     if self.revoked; do
+      if mail.value == "APPEND"; do
+        // The host sends two lines for APPEND. Drain the second line before
+        // replying or it would be mistaken for a subsequent command.
+        self.drop_revoked_batch = true;
+        return;
+      fi
       if mail.value == "COMMIT"; do
         // Consume the required second protocol line, then reject its token.
         self.awaiting_commit_token = true;
