@@ -150,7 +150,12 @@ verify_generation_frames() {
     echo "DURABLE_SUPERVISOR_GENERATION=FAIL expected=$expected size=$bytes" >&2
     return 1
   fi
+  if ! grep -Fxq "ATTO_KAFKA_RUNTIME_SUPERVISOR_GENERATION=$expected" "$tmp/server.err"; then
+    echo "RUNTIME_SUPERVISOR_GENERATION_MISMATCH expected=$expected" >&2
+    return 1
+  fi
   echo "DURABLE_SUPERVISOR_GENERATION=VERIFIED generation=$expected"
+  echo "RUNTIME_SUPERVISOR_GENERATION=VERIFIED generation=$expected"
 }
 start_broker
 verify_generation_frames 1
