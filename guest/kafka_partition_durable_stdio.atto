@@ -87,6 +87,12 @@ define actor KafkaDurablePartitionActor as
       self.send("APPENDED");
       return;
     fi
+    // STOP is runtime lifecycle ingress, not ordinary guest data. Even a
+    // revoked activation MUST terminate physically when stdin closes.
+    if mail.value == "STOP"; do
+      self.end();
+      return;
+    fi
     if mail.value == "REVOKE"; do
       // Trusted runtime-only stdin bridge. Revocation is terminal for this
       // activation and clears all tentative actor-owned commit authority.
@@ -153,10 +159,6 @@ define actor KafkaDurablePartitionActor as
       // No tentative record is visible until its fsync-backed COMMIT.
       stdio.println(self.next_offset);
       self.send("WATERMARK");
-      return;
-    fi
-    if mail.value == "STOP"; do
-      self.end();
       return;
     fi
     self.send("ERR");
