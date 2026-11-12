@@ -451,3 +451,38 @@ fn stale_or_oversized_range_is_rejected_before_records_escape() {
         "READ_RANGE ffffffffffffffffffffffffffffffff 0 1 65536"), "");
     assert!(!fresh.child.wait().unwrap().success());
 }
+
+#[test]
+#[ignore = "opt-in host-only storage IPC microbenchmark; does not measure Atto execution"]
+fn benchmark_single_record_vs_fenced_range_fetch() {
+    use std::time::Instant;
+    let scratch = Scratch::new();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "RECOVERED 0 0");
+    const RECORDS: u64 = 128;
+    const REPEATS: usize = 16;
+    for offset in 0..RECORDS {
+        assert_eq!(server.command(&format!("APPEND {offset} 0 {}", hex(offset))),
+            format!("SYNCED {offset}"));
+    }
+    let expected: Vec<String> = (0..RECORDS).map(hex).collect();
+    let budget = expected[0].len() / 2 * RECORDS as usize;
+    let start_single = Instant::now();
+    for _ in 0..REPEATS {
+        for offset in 0..RECORDS {
+            assert_eq!(server.command(&format!("READ {offset}")),
+                format!("BATCH {}", expected[offset as usize]));
+        }
+    }
+    let individual = start_single.elapsed();
+    let start_range = Instant::now();
+    for _ in 0..REPEATS {
+        assert_eq!(server.read_range(0, RECORDS as usize, budget), expected);
+    }
+    let ranged = start_range.elapsed();
+    println!("HOST_ONLY_KAFKA_FETCH_IPC_BENCH records={RECORDS} repeats={REPEATS} \\
+              single_read_ms={:.3} range_read_ms={:.3} speed_ratio={:.2} \\
+              atto_guest=NOT_EXECUTED durability=PREPOPULATED",
+        individual.as_secs_f64() * 1000.0, ranged.as_secs_f64() * 1000.0,
+        individual.as_secs_f64() / ranged.as_secs_f64());
+}
