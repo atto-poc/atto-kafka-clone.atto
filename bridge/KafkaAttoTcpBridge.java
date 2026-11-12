@@ -50,16 +50,24 @@ public final class KafkaAttoTcpBridge {
     private KafkaAttoTcpBridge() { }
 
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
-    private static final class Disk implements AutoCloseable {
+    // Package-private for tests; public bridge CLI has no fault parameters.
+    static final class Disk implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long next;
         Disk(String binary, String directory) throws IOException {
+            this(binary, directory, null);
+        }
+        // Only a test-only binary compiled with Cargo feature fault-injection
+        // recognizes this environment variable. Production binary ignores it.
+        Disk(String binary, String directory, String testFault) throws IOException {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
-            process = new ProcessBuilder(binary, "--data-dir", directory)
-                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            ProcessBuilder builder = new ProcessBuilder(binary, "--data-dir", directory)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT);
+            if (testFault != null) builder.environment().put("ATTO_KAFKA_TEST_FAULT", testFault);
+            process = builder.start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
             out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
             try {
@@ -132,21 +140,40 @@ public final class KafkaAttoTcpBridge {
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
+            try {
+                if (!process.waitFor(5, TimeUnit.SECONDS))
+                    System.err.println("ATK3_DISK_PROCESS_UNQUIESCED=YES; writer lease not released");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
-    private static final class Guest implements AutoCloseable {
+    // Package-private, test-only lifecycle hooks with no public TCP/CLI flag.
+    enum GuestFault { AfterPrepare, BeforeCommit, AfterCommit }
+    @FunctionalInterface interface GuestFaultHook {
+        void at(GuestFault phase) throws IOException;
+    }
+    private static final GuestFaultHook NO_GUEST_FAULTS = phase -> { };
+
+    static final class Guest implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
         private final Disk disk;
+        private final GuestFaultHook faultHook;
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
         Guest(List<String> command, Disk disk) throws Exception {
+            this(command, disk, NO_GUEST_FAULTS);
+        }
+        Guest(List<String> command, Disk disk, GuestFaultHook faultHook) throws Exception {
             this.disk = disk;
+            if (faultHook == null) throw new IOException("null guest fault hook");
+            this.faultHook = faultHook;
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -257,10 +284,13 @@ public final class KafkaAttoTcpBridge {
                     if (!"APPENDED".equals(ack)) throw new IOException("bad ephemeral ACK");
                 } else {
                     if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
-                    disk.append(offset, batch); // fsync must succeed before COMMIT is sent
+                    faultHook.at(GuestFault.AfterPrepare);
+                    disk.append(offset, batch); // Rust fsync must precede actor COMMIT
+                    faultHook.at(GuestFault.BeforeCommit);
                     write("COMMIT");
                     if (!"APPENDED".equals(line()))
                         throw new IOException("Atto actor did not commit after durable fsync");
+                    faultHook.at(GuestFault.AfterCommit);
                 }
                 expectedNextOffset++; // continuity witness, not an allocator
                 admittedBytes += batch.length;

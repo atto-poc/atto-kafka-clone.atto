@@ -38,6 +38,14 @@ fn validate(header: &[u8; HEADER], batch: &[u8], offset: u64, epoch: u64) -> io:
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ack { Write, Fsync }
+
+/// Physical fault boundaries. Production appends always use a no-op callback.
+/// Only explicitly feature-gated test builds can inject failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultPhase {
+    BeforeRotate, AfterRotate, BeforeWrite, AfterHeaderWrite,
+    AfterPayloadWrite, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub max_batch_bytes: usize,
@@ -125,15 +133,16 @@ impl Log {
         let path = self.path(base, "log");
         checked_file(&path)?;
         let mut file = OpenOptions::new().read(true).write(last).open(&path)?;
-        let mut size = file.metadata()?.len();
+        let size = file.metadata()?.len();
         if size > self.config.max_segment_bytes { return Err(bad("segment quota")); }
         let mut cursor = 0u64;
         let mut index = Vec::new();
         let mut positions = Vec::new();
         while cursor < size {
             if size - cursor < HEADER as u64 {
-                if !last { return Err(bad("torn non-final header")); }
-                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+                // An unacknowledged but fsynced record is indistinguishable
+                // from an acknowledged one after crash. Never discard bytes.
+                return Err(bad("torn log header: explicit repair required"));
             }
             file.seek(SeekFrom::Start(cursor))?;
             let mut head = [0u8; HEADER];
@@ -146,8 +155,7 @@ impl Log {
             let end = cursor.checked_add(HEADER as u64 + len as u64)
                 .ok_or_else(|| bad("length overflow"))?;
             if end > size {
-                if !last { return Err(bad("torn non-final payload")); }
-                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+                return Err(bad("torn log payload: explicit repair required"));
             }
             let mut bytes = vec![0u8; len];
             file.read_exact(&mut bytes)?;
@@ -180,6 +188,21 @@ impl Log {
     pub fn segment_count(&self) -> usize { self.segments.len() }
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn append(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack) -> io::Result<Receipt> {
+        self.append_inner(offset, epoch, batch, ack, |_| Ok(()))
+    }
+
+    /// Only compiled into an explicitly opted-in fault test binary. A
+    /// production `cargo build --release` cannot invoke this API.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn append_fault_injected<F>(&mut self, offset: u64, epoch: u64,
+                                    batch: &[u8], ack: Ack, hook: F) -> io::Result<Receipt>
+    where F: FnMut(FaultPhase) -> io::Result<()> {
+        self.append_inner(offset, epoch, batch, ack, hook)
+    }
+
+    fn append_inner<F>(&mut self, offset: u64, epoch: u64, batch: &[u8],
+                       ack: Ack, mut hook: F) -> io::Result<Receipt>
+    where F: FnMut(FaultPhase) -> io::Result<()> {
         if self.poisoned { return Err(fence("poisoned; restart and recover")); }
         if offset != self.next || offset > i64::MAX as u64 || epoch < self.epoch {
             return Err(bad("stale, duplicate or gapped actor offset/epoch"));
@@ -200,7 +223,9 @@ impl Log {
             .is_none_or(|n| n > self.config.max_total_bytes) { return Err(bad("disk quota")); }
         let operation = (|| -> io::Result<()> {
             if self.segments.last().is_none_or(|s| s.bytes + size > self.config.max_segment_bytes) {
+                hook(FaultPhase::BeforeRotate)?;
                 self.rotate()?;
+                hook(FaultPhase::AfterRotate)?;
             }
             let seg = self.segments.last().ok_or_else(|| bad("missing segment"))?;
             let path = self.path(seg.base, "log");
@@ -209,16 +234,22 @@ impl Log {
             checked_file(&idxpath)?;
             let mut file = OpenOptions::new().append(true).open(path)?;
             if file.metadata()?.len() != seg.bytes { return Err(fence("concurrent file modification")); }
+            hook(FaultPhase::BeforeWrite)?;
             file.write_all(&head)?;
+            hook(FaultPhase::AfterHeaderWrite)?;
             file.write_all(batch)?;
+            hook(FaultPhase::AfterPayloadWrite)?;
             if ack == Ack::Fsync { file.sync_data()?; }
+            hook(FaultPhase::AfterLogFsync)?;
             let mut index = OpenOptions::new().append(true).open(idxpath)?;
             if index.metadata()?.len() != (seg.end - seg.base) * 16 {
                 return Err(fence("concurrent index modification"));
             }
             index.write_all(&offset.to_be_bytes())?;
             index.write_all(&seg.bytes.to_be_bytes())?;
+            hook(FaultPhase::AfterIndexWrite)?;
             if ack == Ack::Fsync { index.sync_data()?; }
+            hook(FaultPhase::AfterIndexFsync)?;
             Ok(())
         })();
         if let Err(err) = operation { self.poisoned = true; return Err(err); }
