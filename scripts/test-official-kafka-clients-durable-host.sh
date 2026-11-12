@@ -35,7 +35,7 @@ start() {
   local -a inject=()
   if [[ -n "${2:-}" ]]; then inject=(env "ATTO_KAFKA_TEST_FAULT=$2"); fi
   "${inject[@]}" java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
-    --durable "$tmp/data/partition" "$disk" -- \
+    --durable-host-only-test-double "$tmp/data/partition" "$disk" -- \
     java -cp "$tmp/classes" KafkaDurableGuestDouble "$mode" \
     > "$tmp/bridge.out" 2> "$tmp/bridge.err" &
   pid="$!"
@@ -53,6 +53,16 @@ start() {
   return 1
 }
 cp="$tmp/classes:$(cat "$tmp/deps.txt")"
+# Direct unsupervised durable mode MUST refuse admission before listening.
+if java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
+     --durable "$tmp/data/partition" "$disk" -- \
+     java -cp "$tmp/classes" KafkaDurableGuestDouble normal \
+     > "$tmp/unsupervised.out" 2> "$tmp/unsupervised.err"; then
+  echo "HOST_ONLY_UNSUPERVISED_DURABLE_UNEXPECTEDLY_STARTED" >&2
+  exit 1
+fi
+grep -Fq "durable Kafka requires runtime-supervisor launcher" "$tmp/unsupervised.err"
+echo "UNSUPERVISED_DURABLE_BRIDGE_REJECTED=EXECUTED_PASS"
 start normal
 java -cp "$cp" KafkaOfficialClientContractTest --produce-only --port "$port" 128
 kill -KILL "$pid"
