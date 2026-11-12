@@ -45,8 +45,9 @@ No backend is called a Kafka implementation before those tests pass.
 The second byte-identical file, `guest/kafka_partition_actor_native.atto`,
 executes actual `define actor KafkaPartition`, `spawn`, `send`, `stop` on
 the compiler-emitted native OresVM MAIN-domain runtime (LLVM counterpart under
-`tests/fixtures/`). The actor owns `next_offset` and a rolling base-11
-ordering digest; it receives five ordered integer commands.
+`tests/fixtures/`). The actor owns a rolling base-11 ingress-order digest and receives five
+ordered integer commands. The separate scalar fixture checks the offset
+transition rules.
 
 The LLVM native execution test links **compiler-produced IR**, not host actor
 emulation, to the repository's `ActorOwnedI64Heap`, `NativeActorScheduler`,
