@@ -32,7 +32,7 @@ fn hex(offset: u64) -> String {
 }
 struct Server {
     child: Child, input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>, token: String,
+    output: BufReader<ChildStdout>, token: String, generation: u64,
 }
 impl Server {
     fn start(root: &Path) -> Self { Self::start_with_fault(root, None) }
@@ -46,7 +46,7 @@ impl Server {
         let input = BufWriter::new(child.stdin.take().unwrap());
         let output = BufReader::new(child.stdout.take().unwrap());
         let token = format!("{:032x}", ACTIVATIONS.fetch_add(1, Ordering::Relaxed));
-        Self { child, input, output, token }
+        Self { child, input, output, token, generation: 0 }
     }
     fn line(&mut self) -> String {
         let mut s = String::new();
@@ -57,7 +57,11 @@ impl Server {
             self.input.flush().unwrap();
             let mut reply = String::new();
             self.output.read_line(&mut reply).unwrap();
-            assert_eq!(reply.trim_end(), format!("FENCED {}", self.token));
+            let receipt = reply.trim_end();
+            let prefix = format!("FENCED {} ", self.token);
+            assert!(receipt.starts_with(&prefix), "missing durable FENCED epoch: {receipt}");
+            self.generation = receipt[prefix.len()..].parse::<u64>().unwrap();
+            assert!(self.generation > 0);
         }
         greeting
     }
@@ -68,14 +72,16 @@ impl Server {
     }
     fn command(&mut self, text: &str) -> String {
         let transformed = if let Some(rest) = text.strip_prefix("APPEND ") {
-            format!("APPEND {} {}", self.token, rest)
+            let parts: Vec<&str> = rest.splitn(3, ' ').collect();
+            assert_eq!(parts.len(), 3);
+            format!("APPEND {} {} {} {}", self.token, parts[0], self.generation, parts[2])
         } else if let Some(rest) = text.strip_prefix("READ ") {
             format!("READ {} {}", self.token, rest)
         } else if text == "WATERMARK" {
             format!("WATERMARK {}", self.token)
         } else { text.to_owned() };
         let reply = self.raw_command(&transformed);
-        if let Some(offset) = reply.strip_prefix(&format!("SYNCED {} ", self.token)) {
+        if let Some(offset) = reply.strip_prefix(&format!("SYNCED {} {} ", self.token, self.generation)) {
             format!("SYNCED {offset}")
         } else if let Some(data) = reply.strip_prefix(&format!("BATCH {} ", self.token)) {
             format!("BATCH {data}")
@@ -101,7 +107,7 @@ fn fsync_ack_survives_sigkill_and_restarts_at_actor_supplied_offset() {
     child.child.kill().unwrap(); child.child.wait().unwrap();
     drop(child);
     let mut reopened = Server::start(&scratch.log());
-    assert_eq!(reopened.line(), "RECOVERED 100 0");
+    assert_eq!(reopened.line(), "RECOVERED 100 1");
     assert_eq!(reopened.command("READ 0"), format!("BATCH {}", hex(0)));
     assert_eq!(reopened.command("READ 100"), "END");
     assert_eq!(reopened.command(&format!("APPEND 100 0 {}", hex(100))), "SYNCED 100");
@@ -184,7 +190,7 @@ fn a_partially_written_tail_is_truncated_to_last_valid_ack() {
     let before = fs::metadata(&entry).unwrap().len();
     OpenOptions::new().append(true).open(&entry).unwrap().write_all(b"ATK3\x01").unwrap();
     let mut recovered = Server::start(&scratch.log());
-    assert_eq!(recovered.line(), "RECOVERED 1 0");
+    assert_eq!(recovered.line(), "RECOVERED 1 1");
     assert_eq!(recovered.command("READ 0"), format!("BATCH {}", hex(0)));
     assert_eq!(fs::metadata(entry).unwrap().len(), before);
 }
@@ -213,13 +219,13 @@ fn stale_activation_token_cannot_append_or_return_fsync_receipt() {
     drop(old);
 
     let mut current = Server::start(&scratch.log());
-    assert_eq!(current.line(), "RECOVERED 1 0");
+    assert_eq!(current.line(), "RECOVERED 1 1");
     assert_ne!(prior_token, current.token);
     assert_eq!(current.raw_command(&format!("APPEND {} 1 0 {}", prior_token, hex(1))), "");
     assert!(!current.child.wait().unwrap().success());
     drop(current);
     let mut recovered = Server::start(&scratch.log());
-    assert_eq!(recovered.line(), "RECOVERED 1 0");
+    assert_eq!(recovered.line(), "RECOVERED 1 1");
     assert_eq!(recovered.command(&format!("APPEND 1 0 {}", hex(1))), "SYNCED 1");
 }
 #[test]
@@ -246,7 +252,7 @@ fn injected_barrier_failures_never_emit_synced_and_recover_contiguous_log() {
         assert_eq!(checkpoint_size, if fault == "after_ack_checkpoint" { 24 } else { 0 },
             "checkpoint must reflect the injected barrier");
         let mut resumed = Server::start(&scratch.log());
-        assert_eq!(resumed.line(), "RECOVERED 1 0");
+        assert_eq!(resumed.line(), "RECOVERED 1 1");
         assert_eq!(resumed.command("READ 0"), format!("BATCH {}", hex(0)));
         assert_eq!(resumed.command(&format!("APPEND 1 0 {}", hex(1))), "SYNCED 1");
     }
@@ -263,6 +269,70 @@ fn duplicate_activation_bind_fails_before_any_append() {
     let mut fresh = Server::start(&scratch.log());
     assert_eq!(fresh.line(), "RECOVERED 0 0");
     assert_eq!(fresh.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+}
+#[test]
+fn supervisor_generation_advances_across_empty_restart_before_any_append() {
+    let scratch = Scratch::new();
+    let mut first = Server::start(&scratch.log());
+    assert_eq!(first.line(), "RECOVERED 0 0");
+    assert_eq!(first.generation, 1);
+    first.child.kill().unwrap(); first.child.wait().unwrap();
+    drop(first);
+    let mut second = Server::start(&scratch.log());
+    assert_eq!(second.line(), "RECOVERED 0 0");
+    assert_eq!(second.generation, 2);
+    second.child.kill().unwrap(); second.child.wait().unwrap();
+    drop(second);
+    let mut third = Server::start(&scratch.log());
+    assert_eq!(third.line(), "RECOVERED 0 0");
+    assert_eq!(third.generation, 3);
+    assert_eq!(third.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+}
+#[test]
+fn stale_generation_is_rejected_even_with_current_session_token() {
+    let scratch = Scratch::new();
+    let mut first = Server::start(&scratch.log());
+    assert_eq!(first.line(), "RECOVERED 0 0");
+    assert_eq!(first.generation, 1);
+    first.child.kill().unwrap(); first.child.wait().unwrap();
+    drop(first);
+    let mut current = Server::start(&scratch.log());
+    assert_eq!(current.line(), "RECOVERED 0 0");
+    assert_eq!(current.generation, 2);
+    let stale = format!("APPEND {} 0 1 {}", current.token, hex(0));
+    assert_eq!(current.raw_command(&stale), "", "stale epoch must have no SYNCED");
+    assert!(!current.child.wait().unwrap().success());
+    drop(current);
+    let mut replacement = Server::start(&scratch.log());
+    assert_eq!(replacement.line(), "RECOVERED 0 0");
+    assert_eq!(replacement.generation, 3);
+    assert_eq!(replacement.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+}
+#[test]
+fn corrupt_torn_or_missing_supervisor_epoch_ledger_refuses_ready() {
+    for state in ["corrupt", "torn", "missing"] {
+        let scratch = Scratch::new();
+        let mut owner = Server::start(&scratch.log());
+        assert_eq!(owner.line(), "RECOVERED 0 0");
+        assert_eq!(owner.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+        owner.child.kill().unwrap(); owner.child.wait().unwrap();
+        drop(owner);
+        let ledger = scratch.log().join(".supervisor_epoch");
+        let bytes = fs::read(&ledger).unwrap();
+        assert_eq!(bytes.len(), 16);
+        match state {
+            "corrupt" => {
+                let mut altered = bytes.clone(); altered[7] ^= 0x40;
+                fs::write(&ledger, &altered).unwrap();
+            }
+            "torn" => { fs::write(&ledger, &bytes[..13]).unwrap(); }
+            "missing" => { fs::remove_file(&ledger).unwrap(); }
+            _ => unreachable!(),
+        }
+        let mut failed = Server::start(&scratch.log());
+        assert_eq!(failed.line(), "", "corrupted epoch ledger must reject RECOVERED/READY");
+        assert!(!failed.child.wait().unwrap().success());
+    }
 }
 #[test]
 fn malformed_request_never_yields_synced_receipt() {
