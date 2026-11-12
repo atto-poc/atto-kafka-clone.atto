@@ -79,13 +79,16 @@ javac --release 21 -d "$tmp/classes" \
   "$root/bridge/KafkaRequests.java" "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaAttoTcpBridge.java"
 javac --release 21 -cp "$tmp/classes:$compiler_cp" -d "$tmp/classes" \
-  "$root/bridge/KafkaRuntimeSupervisorMain.java"
+  "$root/bridge/KafkaRuntimeSupervisorMain.java" \
+  "$root/bridge/KafkaM5PhysicalTakeoverTest.java"
 javac --release 21 -cp "$tmp/classes:$client_cp" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientContractTest.java"
 cargo build --offline --release --manifest-path "$root/rust/Cargo.toml" \
   --bin kafka_disk_primitive
 disk="$root/rust/target/release/kafka_disk_primitive"
 test -x "$disk"
+java -cp "$tmp/classes:$compiler_cp" KafkaM5PhysicalTakeoverTest \
+  "$disk" "$tmp/m5-physical" "$root/fixtures/kafka_magic2_one_record.hex"
 if ! java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
       < "$root/guest/kafka_partition_durable_stdio.input" \
       > "$tmp/actor.out" 2> "$tmp/actor.err"; then
