@@ -480,9 +480,7 @@ fn benchmark_single_record_vs_fenced_range_fetch() {
         assert_eq!(server.read_range(0, RECORDS as usize, budget), expected);
     }
     let ranged = start_range.elapsed();
-    println!("HOST_ONLY_KAFKA_FETCH_IPC_BENCH records={RECORDS} repeats={REPEATS} \\
-              single_read_ms={:.3} range_read_ms={:.3} speed_ratio={:.2} \\
-              atto_guest=NOT_EXECUTED durability=PREPOPULATED",
+    println!("HOST_ONLY_KAFKA_FETCH_IPC_BENCH records={RECORDS} repeats={REPEATS} single_read_ms={:.3} range_read_ms={:.3} speed_ratio={:.2} atto_guest=NOT_EXECUTED durability=PREPOPULATED",
         individual.as_secs_f64() * 1000.0, ranged.as_secs_f64() * 1000.0,
         individual.as_secs_f64() / ranged.as_secs_f64());
 }
