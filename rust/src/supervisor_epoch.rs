@@ -78,7 +78,8 @@ impl EpochLedger {
         let mut frame = [0u8; FRAME];
         frame[..4].copy_from_slice(MAGIC);
         frame[4..12].copy_from_slice(&next.to_be_bytes());
-        frame[12..16].copy_from_slice(&crc32c(&frame[..12]).to_be_bytes());
+        let checksum = crc32c(&frame[..12]);
+        frame[12..16].copy_from_slice(&checksum.to_be_bytes());
         let operation = (|| -> io::Result<()> {
             let meta = fs::symlink_metadata(&self.path)?;
             if meta.file_type().is_symlink() || !meta.is_file() {
