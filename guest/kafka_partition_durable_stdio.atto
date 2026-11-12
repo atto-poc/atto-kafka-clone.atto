@@ -1,0 +1,133 @@
+// M2 durable single-partition Atto guest contract.
+// Experimental, legacy actor entrypoint syntax: compile against pinned Java/GraalVM
+// compiler before claiming real guest execution. No Java-owned message store.
+// The actor is the sole next-offset allocator and ACK authority.
+// Native Rust helper performs only offset-labelled disk operations and fsync.
+//
+// Startup: BOOTSTRAP; host verifies/reconstructs native WAL, then RESTORE_*
+// tokens, SEAL -> SEALED + READY. Host must not bind TCP before READY.
+// APPEND + opaque hex -> actor prints candidate offset + PREPARED.
+// Host performs fsync with that actor offset, THEN sends COMMIT to actor.
+// Only actor COMMIT emits APPENDED. Errors/timeout must kill and fence guest.
+// WATERMARK -> actor prints committed next_offset followed by WATERMARK.
+// There is no in-memory record array or host-supplied Kafka ACK.
+define actor KafkaDurablePartitionActor as
+  let int next_offset = 0;
+  let bool restoring = true;
+  let bool expecting_batch = false;
+  let bool append_pending = false;
+
+  on_start(): void {
+    return;
+  }
+
+  receive(ActorMail<string> mail): void {
+    if self.restoring; do
+      if mail.value == "RESTORE_1000"; do
+        self.next_offset = self.next_offset + 1000;
+        self.send("RESTORED");
+        return;
+      fi
+      if mail.value == "RESTORE_100"; do
+        self.next_offset = self.next_offset + 100;
+        self.send("RESTORED");
+        return;
+      fi
+      if mail.value == "RESTORE_10"; do
+        self.next_offset = self.next_offset + 10;
+        self.send("RESTORED");
+        return;
+      fi
+      if mail.value == "RESTORE_1"; do
+        self.next_offset = self.next_offset + 1;
+        self.send("RESTORED");
+        return;
+      fi
+      if mail.value == "SEAL"; do
+        self.restoring = false;
+        self.send("SEALED");
+        return;
+      fi
+      self.send("ERR");
+      return;
+    fi
+    if self.expecting_batch; do
+      self.expecting_batch = false;
+      self.append_pending = true;
+      // PREPARED does not increment the committed offset.
+      // The trusted host sees the actor-issued candidate BEFORE fsync.
+      stdio.println(self.next_offset);
+      self.send("PREPARED");
+      return;
+    fi
+    if mail.value == "APPEND"; do
+      if self.append_pending; do
+        self.send("ERR");
+        return;
+      fi
+      self.expecting_batch = true;
+      return;
+    fi
+    if mail.value == "COMMIT"; do
+      if !self.append_pending; do
+        self.send("ERR");
+        return;
+      fi
+      // Only called after the native primitive confirmed fsync.
+      self.next_offset = self.next_offset + 1;
+      self.append_pending = false;
+      self.send("APPENDED");
+      return;
+    fi
+    if mail.value == "WATERMARK"; do
+      // No tentative record is visible until its fsync-backed COMMIT.
+      stdio.println(self.next_offset);
+      self.send("WATERMARK");
+      return;
+    fi
+    if mail.value == "STOP"; do
+      self.end();
+      return;
+    fi
+    self.send("ERR");
+    return;
+  }
+end
+
+pub async routine main(): void {
+  val worker = spawn KafkaDurablePartitionActor();
+  await worker.get_ready();
+  stdio.println("BOOTSTRAP");
+  loop {
+    val Option<string> request = stdio.stdin.read_line();
+    if request.is_none(); do
+      worker.send("STOP");
+      await worker.get_done();
+      return;
+    fi
+    val string op = request.unwrap();
+    if op == "APPEND"; do
+      val Option<string> batch = stdio.stdin.read_line();
+      if batch.is_none(); do
+        worker.send("STOP");
+        await worker.get_done();
+        return;
+      fi
+      worker.send("APPEND");
+      worker.send(batch.unwrap());
+    elseif op == "RESTORE_1000" || op == "RESTORE_100" ||
+      op == "RESTORE_10" || op == "RESTORE_1" || op == "SEAL" ||
+      op == "COMMIT" || op == "WATERMARK"; do
+      worker.send(op);
+    else
+      worker.send("STOP");
+      await worker.get_done();
+      return;
+    fi
+    val ack = (await worker.outputs.next()).value.unwrap();
+    stdio.println(ack.value);
+    if op == "SEAL"; do
+      stdio.println("READY");
+    fi
+  }
+}
