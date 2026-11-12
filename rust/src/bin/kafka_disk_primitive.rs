@@ -131,6 +131,12 @@ fn run() -> io::Result<()> {
                 let epoch = epoch.parse::<u64>().map_err(|_| invalid("actor epoch"))?;
                 if offset >= 100_000 { return Err(invalid("actor offset quota")); }
                 let record = decode(hex)?;
+                #[cfg(debug_assertions)]
+                let r = match std::env::var("ATTO_KAFKA_TEST_FAULT") {
+                    Ok(point) => log.append_test_fault(offset, epoch, &record, Ack::Fsync, &point)?,
+                    Err(_) => log.append(offset, epoch, &record, Ack::Fsync)?,
+                };
+                #[cfg(not(debug_assertions))]
                 let r = log.append(offset, epoch, &record, Ack::Fsync)?;
                 if !r.fsynced || r.offset != offset { return Err(invalid("fsync receipt failure")); }
                 writeln!(output, "SYNCED {token} {offset}")?;
