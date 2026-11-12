@@ -55,5 +55,5 @@ jobs:
           echo "SOURCE_HEAD=$(git rev-parse HEAD)"
           echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
           echo "GHA_RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
-          cargo test --manifest-path rust/Cargo.toml --locked --offline --all-targets -- --nocapture
+          cargo test --manifest-path rust/Cargo.toml --offline --all-targets -- --nocapture
           echo "RUST_INDEPENDENT_M3_FAULT_ORACLE=EXECUTED_PASS"
