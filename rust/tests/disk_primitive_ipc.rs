@@ -256,7 +256,8 @@ fn duplicate_activation_bind_fails_before_any_append() {
     let scratch = Scratch::new();
     let mut server = Server::start(&scratch.log());
     assert_eq!(server.line(), "RECOVERED 0 0");
-    assert_eq!(server.raw_command(&format!("FENCE {}", server.token)), "");
+    let repeated = server.token.clone();
+    assert_eq!(server.raw_command(&format!("FENCE {repeated}")), "");
     assert!(!server.child.wait().unwrap().success());
     drop(server);
     let mut fresh = Server::start(&scratch.log());
