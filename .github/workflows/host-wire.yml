@@ -28,6 +28,18 @@ jobs:
           echo "BRIDGE_SHA=$(git hash-object bridge/KafkaWire.java)"
           echo "ATTO_FIXTURE_SHA=$(git hash-object guest/partition_actor_smoke.atto)"
           echo "ATTO_GUEST=NOT_EXECUTED"
+      - name: Legacy blocking TCP bridge is denied by default
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          bash scripts/run-atto-kafka-loopback.sh /does-not-exist >"$RUNNER_TEMP/legacy.out" 2>"$RUNNER_TEMP/legacy.err"
+          rc=$?
+          set -e
+          test "$rc" -eq 77
+          grep -Fq "BLOCKED: legacy synchronous TCP/stdio bridge" "$RUNNER_TEMP/legacy.err"
+          echo "LEGACY_BLOCKING_BRIDGE_DEFAULT=DENIED"
+          echo "ATTO_NATIVE_ASYNC_GUEST_EXECUTED=false"
       - name: Compile and run host-only protocol tests
         shell: bash
         run: bash scripts/test-host-wire.sh
