@@ -1,0 +1,41 @@
+name: Atto Redis Java reference exact-blob carrier
+on:
+  push:
+    branches:
+      - ci/redis-java-ref-45-20261113
+permissions:
+  contents: read
+jobs:
+  redis-java-exact-blob:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify exact private source blobs copied without credentials
+        run: |
+          set -euo pipefail
+          base=ci/atto-redis-reference-45
+          test "$(git hash-object "$base/bridge/AttoRedisAsyncNioServer.java")" = b38367fca8ddfb18285ab64142bee164d0046364
+          test "$(git hash-object "$base/reference/java/RedisJavaReference.java")" = ed74fdcfb358552bf688dca60500e23d45e6a7e4
+          test "$(git hash-object "$base/reference/java/RedisJavaReferenceTest.java")" = 7139d0084a3b03ac899f3fe189b2582da84d650e
+          echo 'SOURCE_REPO=ores-truffle-oreslang/atto-redis-clone.atto'
+          echo 'SOURCE_HEAD=b49ce662d8e73b2ac30178d4f96e78fb589bcc58'
+          echo 'BLOB_VERIFICATION=PASS (three Java files only; NOT full tree)'
+      - name: Compile independent Java NIO2 RESP2 reference
+        run: |
+          set -euo pipefail
+          base=ci/atto-redis-reference-45
+          mkdir -p build/java-reference
+          javac --release 21 -d build/java-reference "$base/bridge/AttoRedisAsyncNioServer.java" "$base/reference/java/RedisJavaReference.java" "$base/reference/java/RedisJavaReferenceTest.java"
+      - name: Run Java reference wire, pipelining, and ownership regressions
+        run: |
+          java -cp build/java-reference RedisJavaReferenceTest
+          echo 'ATTO_GUEST=NOT_EXECUTED'
+          echo 'RUST_REFERENCE=NOT_EXECUTED'
+          echo 'SCOPE=EXACT_JAVA_FILE_SUBSET'
