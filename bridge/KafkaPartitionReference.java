@@ -41,21 +41,32 @@ public final class KafkaPartitionReference {
         return assigned;
     }
 
-    /** Returns immutable ownership boundaries: each returned batch is a copy. */
-    public synchronized List<byte[]> fetch(long fromOffset, int maxBytes) throws KafkaWire.Malformed {
+    public record Snapshot(long highWatermark, List<byte[]> batches) { }
+
+    /**
+     * One atomic partition view: bytes and watermark come from the same state.
+     * All returned arrays are detached copies; no mutable owner state escapes.
+     */
+    public synchronized Snapshot snapshot(long fromOffset, int maxBytes) throws KafkaWire.Malformed {
         if (fromOffset < 0 || maxBytes < 0 || maxBytes > MAX_LOG_BYTES) {
             throw new KafkaWire.Malformed("invalid fetch bound or offset");
         }
         ArrayList<byte[]> result = new ArrayList<>();
         int used = 0;
-        if (fromOffset >= nextOffset || maxBytes == 0) return result;
-        for (int i = (int) fromOffset; i < log.size(); i++) {
-            byte[] batch = log.get(i);
-            if (batch.length > maxBytes - used) break;
-            result.add(batch.clone());
-            used += batch.length;
+        if (fromOffset < nextOffset && maxBytes != 0) {
+            for (int i = (int) fromOffset; i < log.size(); i++) {
+                byte[] batch = log.get(i);
+                if (batch.length > maxBytes - used) break;
+                result.add(batch.clone());
+                used += batch.length;
+            }
         }
-        return result;
+        return new Snapshot(nextOffset, List.copyOf(result));
+    }
+
+    /** Backward-compatible bounded read convenience for model-only tests. */
+    public List<byte[]> fetch(long fromOffset, int maxBytes) throws KafkaWire.Malformed {
+        return snapshot(fromOffset, maxBytes).batches();
     }
 
     public synchronized long highWatermark() { return nextOffset; }
