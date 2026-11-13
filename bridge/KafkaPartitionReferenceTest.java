@@ -17,7 +17,7 @@ public final class KafkaPartitionReferenceTest {
         catch (KafkaWire.Malformed expected) { checks++; return; }
         throw new AssertionError("expected rejection: " + why);
     }
-    private static byte[] batch() {
+    static byte[] batch() {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         KafkaWire.putI64(out, 0);
         KafkaWire.putI32(out, 0);
