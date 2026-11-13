@@ -1,0 +1,53 @@
+name: Redis #45 exact-full-tree private carrier
+on:
+  push:
+    branches:
+      - ci/redis-full-45-20261113
+permissions:
+  contents: read
+jobs:
+  exact-tree-reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact complete source Git tree SHA before any test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD:mirror/redis-45')" = 'bec30369f77ab7c30e49e14381041afba7f79209'
+          test "$(git ls-files 'mirror/redis-45/**' | wc -l | tr -d ' ')" = '54'
+          echo 'SOURCE_REPO=ores-truffle-oreslang/atto-redis-clone.atto'
+          echo 'SOURCE_HEAD=2a4ab64c82f51c767d1b2f78611e6b34bce0e97b'
+          echo 'SOURCE_TREE=bec30369f77ab7c30e49e14381041afba7f79209'
+          echo 'BLOB_COUNT=54 FULL_TREE_VERIFICATION=PASS'
+          echo 'ATTO_GUEST=NOT_EXECUTED'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run complete mirrored Rust reference tests
+        run: cargo test --manifest-path mirror/redis-45/rust/Cargo.toml --all-targets --offline -- --nocapture
+      - name: Strict mirrored Rust reference Clippy
+        run: cargo clippy --manifest-path mirror/redis-45/rust/Cargo.toml --all-targets --offline -- -D warnings
+      - name: Build mirrored Rust reference server and common benchmarking code
+        run: cargo build --manifest-path mirror/redis-45/rust/Cargo.toml --release --offline --bin atto-redis --bin bench_resp
+      - name: Compile and run exact-source RESP2 bridge safety checks
+        run: |
+          set -euo pipefail
+          r=mirror/redis-45
+          mkdir -p build/redis-45
+          javac --release 21 -Xlint:all -d build/redis-45 "$r/bridge/AttoRedisRespBridge.java" "$r/bridge/AttoRedisRespBridgeContractTest.java"
+          java -cp build/redis-45 AttoRedisRespBridgeContractTest
+      - name: Execute Java RESP2 and exact-answer Rust TCP bench
+        run: bash mirror/redis-45/scripts/bench-java-reference.sh
+      - name: Report evidence boundary
+        run: |
+          echo 'FULL_SOURCE_TREE_IDENTICAL=true'
+          echo 'RUST_JAVA_REFERENCE_TESTS=EXECUTED'
+          echo 'ATTO_JAVA_LLVM_DOTNET_GUEST=NOT_EXECUTED'

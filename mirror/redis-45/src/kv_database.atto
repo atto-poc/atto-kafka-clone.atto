@@ -1,0 +1,213 @@
+// Atto Redis clone actor storage contract.
+// NATIVE_COMPILE=NOT_EXECUTED; the storage APIs below are target interfaces.
+// The executable reference is Rust (rust/); there is no Python requirement.
+
+// A value is Option<Bytes>: None is a durable tombstone; Some(empty) is SET "".
+define class KvEntry as
+  final u64 lsn;
+  final Option<Bytes> value;
+end
+
+define serial actor WalWriter as
+  state {
+    let u64 last_accepted_lsn: 0;
+    let u64 last_durable_lsn: 0;
+    let bool poisoned: false;
+  }
+
+  async append_owned(
+    u64 storage_epoch, WalRecord record, SyncPolicy policy
+  ) -> Result<WalAck, StorageError> ::
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    // Runtime primitive must atomically bind writer identity AND epoch.
+    await WalStorage.require_current_writer(storage_epoch, self)?;
+    // The WAL lane must remain FIFO through fsync suspension.
+    val already_poisoned = self.handle_state(critical-read |s| -> {
+      return s.poisoned;
+    });
+    if already_poisoned then
+      return Err(StorageError.poisoned_wal());
+    fi
+    val ack = await WalStorage.append_framed_crc(rt take record, policy)?;
+    val accepted = self.handle_state(critical-write |s| -> {
+      if ack.lsn <= s.last_accepted_lsn then
+        s.poisoned = true;
+        return false;
+      fi
+      s.last_accepted_lsn = ack.lsn;
+      if ack.durable then
+        s.last_durable_lsn = ack.lsn;
+      fi
+      return true;
+    });
+    if accepted eq false then
+      return Err(StorageError.invalid_lsn_order());
+    fi
+    return Ok(ack);
+  end
+
+  async sync_barrier(u64 storage_epoch) -> Result<u64, StorageError> ::
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await WalStorage.require_current_writer(storage_epoch, self)?;
+    return await WalStorage.sync_through_last_admitted();
+  end
+end
+
+define serial actor KvShard as
+  state {
+    let HashMap<Bytes, KvEntry> active: HashMap.new();
+    let Vector<ImmutableMemtable> pending: Vector.new();
+    let Vector<SegmentHandle> segments: Vector.new();
+    let u64 active_bytes: 0;
+    let u64 last_applied_lsn: 0;
+    let bool fail_closed: false;
+  }
+
+  async set(
+    u64 storage_epoch, ActorRef<WalWriter> wal, Bytes key, Bytes value
+  ) -> Result<WalAck, StorageError> ::
+    // SerialCommandLane MUST ensure whole-command FIFO across await.
+    val ticket = await SerialCommandLane.acquire(self)?;
+    defer { ticket.release(); }
+    // Even direct calls to an old shard ref must fail closed.
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await StorageAdmission.require_actor_generation(storage_epoch, self)?;
+    // Reserve fallible hashmap capacity BEFORE persistent log append.
+    // Reserve capacity without returning any state-owned handle: a pointer
+    // or loan token retained across await would violate actor isolation.
+    val capacity = self.handle_state(critical-write |s| -> {
+      return s.active.reserve_capacity(rt borrow key, rt borrow value);
+    });
+    capacity?;
+    val record = WalRecord.set_from_borrow(rt borrow key, rt borrow value)?;
+    val ack = await wal.append_owned(storage_epoch, rt take record, SyncPolicy.always)?;
+    self.handle_state(critical-write |s| -> {
+      s.active.insert_pre_reserved(rt take key,
+        KvEntry(ack.lsn, Some(rt take value)));
+      s.last_applied_lsn = ack.lsn;
+      s.active_bytes = s.active.estimated_bytes();
+    });
+    return Ok(ack);
+  end
+
+  async delete(
+    u64 storage_epoch, ActorRef<WalWriter> wal, Bytes key
+  ) -> Result<WalAck, StorageError> ::
+    val ticket = await SerialCommandLane.acquire(self)?;
+    defer { ticket.release(); }
+    // Even direct calls to an old shard ref must fail closed.
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await StorageAdmission.require_actor_generation(storage_epoch, self)?;
+    val capacity = self.handle_state(critical-write |s| -> {
+      return s.active.reserve_tombstone_capacity(rt borrow key);
+    });
+    capacity?;
+    val record = WalRecord.delete_from_borrow(rt borrow key)?;
+    val ack = await wal.append_owned(storage_epoch, rt take record, SyncPolicy.always)?;
+    self.handle_state(critical-write |s| -> {
+      // Never merely remove an entry: an old SST value might reappear.
+      s.active.insert_pre_reserved(rt take key,
+        KvEntry(ack.lsn, None));
+      s.last_applied_lsn = ack.lsn;
+      s.active_bytes = s.active.estimated_bytes();
+    });
+    return Ok(ack);
+  end
+
+  async get(u64 storage_epoch, Bytes key) -> Result<Option<Bytes>, StorageError> ::
+    // Do not let a read overtake a same-key write suspended at WAL fsync.
+    val ticket = await SerialCommandLane.acquire(self)?;
+    defer { ticket.release(); }
+    // Even direct calls to an old shard ref must fail closed.
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await StorageAdmission.require_actor_generation(storage_epoch, self)?;
+    // Clone immutable handles inside the critical loan. Disk await happens
+    // outside the callback; no actor-state reference escapes.
+    val view = self.handle_state(critical-read |s| -> {
+      return ShardReadView.snapshot_owned(
+        rt borrow s.active, rt borrow s.pending,
+        rt borrow s.segments, s.last_applied_lsn
+      );
+    });
+    return await StoreLookup.read_newest_owned(rt take view, rt take key);
+  end
+
+  async rotate_memtable(u64 storage_epoch, u64 max_bytes) -> Result<Option<ImmutableMemtable>, StorageError> ::
+    // Background spill must be ordered after earlier WAL+apply commands.
+    // A checkpoint/global fence instead uses its privileged drained cut.
+    val ticket = await SerialCommandLane.acquire(self)?;
+    defer { ticket.release(); }
+    // Even direct calls to an old shard ref must fail closed.
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await StorageAdmission.require_actor_generation(storage_epoch, self)?;
+    val durable_lsn = await WalStorage.sync_through_last_admitted()?;
+    return self.handle_state(critical-write |s| -> {
+      if s.active_bytes < max_bytes then
+        return Ok(None);
+      fi
+      // The exact immutable generation remains readable in pending until
+      // its SST manifest has committed; account for fresh active map bytes.
+      val generation = s.active.freeze_replace_through(durable_lsn);
+      s.pending.push(rt share generation);
+      s.active_bytes = 0;
+      return Ok(Some(rt share generation));
+    });
+  end
+
+  async install_persisted_segment(
+    u64 storage_epoch, SegmentHandle segment, u64 generation_id
+  ) -> Result<void, StorageError> ::
+    val admission = await StorageAdmission.enter(storage_epoch)?;
+    defer { admission.release(); }
+    await StorageAdmission.require_actor_generation(storage_epoch, self)?;
+    self.handle_state(critical-write |s| -> {
+      s.segments.push(rt take segment);
+      s.pending.remove_generation(generation_id);
+    });
+    return Ok();
+  end
+end
+
+// A KvDatabase is an immutable routing SNAPSHOT for one storage generation,
+// not a process-lifetime singleton. The root distributes a fresh snapshot
+// after recovery; previous snapshots must fail admission, never hit old actors.
+define class KvDatabase as
+  final u64 storage_epoch;
+  final Vector<ActorRef<KvShard>> shards;
+  final ActorRef<WalWriter> wal;
+
+  shard_index(Bytes key) -> u64 ::
+    // Stable hash partitioning; never use randomized process hash().
+    return StableHash.crc32(rt borrow key) % self.shards.length();
+  end
+
+  async set(Bytes key, Bytes value) -> Result<WalAck, StorageError> ::
+    // Target primitive: atomic enter-or-reject + cancellation-safe owned
+    // generation lease. The lease is held THROUGH WAL append and state apply.
+    // Fencing closes admission and drains these leases before replay.
+    val admission = await StorageAdmission.enter(self.storage_epoch)?;
+    defer { admission.release(); }
+    val i = self.shard_index(key);
+    return await self.shards[i].set(self.storage_epoch, self.wal, rt take key, rt take value);
+  end
+
+  async get(Bytes key) -> Result<Option<Bytes>, StorageError> ::
+    val admission = await StorageAdmission.enter(self.storage_epoch)?;
+    defer { admission.release(); }
+    val i = self.shard_index(key);
+    return await self.shards[i].get(self.storage_epoch, rt take key);
+  end
+
+  async delete(Bytes key) -> Result<WalAck, StorageError> ::
+    val admission = await StorageAdmission.enter(self.storage_epoch)?;
+    defer { admission.release(); }
+    val i = self.shard_index(key);
+    return await self.shards[i].delete(self.storage_epoch, self.wal, rt take key);
+  end
+end
