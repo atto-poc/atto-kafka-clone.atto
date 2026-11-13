@@ -17,11 +17,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse 'HEAD:mirror/redis-45')" = 'bec30369f77ab7c30e49e14381041afba7f79209'
+          test "$(git rev-parse 'HEAD:mirror/redis-45')" = '04304ab66ee68dd15c9932352d24adac30ae474c'
           test "$(git ls-files 'mirror/redis-45/**' | wc -l | tr -d ' ')" = '54'
           echo 'SOURCE_REPO=ores-truffle-oreslang/atto-redis-clone.atto'
-          echo 'SOURCE_HEAD=2a4ab64c82f51c767d1b2f78611e6b34bce0e97b'
-          echo 'SOURCE_TREE=bec30369f77ab7c30e49e14381041afba7f79209'
+          echo 'SOURCE_HEAD=868940cfbd8fac22ace64d7565cc0b6cc50ddc83'
+          echo 'SOURCE_TREE=04304ab66ee68dd15c9932352d24adac30ae474c'
           echo 'BLOB_COUNT=54 FULL_TREE_VERIFICATION=PASS'
           echo 'ATTO_GUEST=NOT_EXECUTED'
       - uses: dtolnay/rust-toolchain@stable
