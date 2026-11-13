@@ -126,6 +126,38 @@ public final class KafkaJavaReferenceServerTest {
             ok(ec.i64() == -1 && ec.i64() == 0, "ListOffsets earliest");
             ec.atEnd();
 
+            // Repeat the same exact-valid input over TCP: only the stored clone
+            // receives a new base offset; the CRC covers bytes starting at 21.
+            ByteBuffer second = call(producer, 0, 3, 108, produce(original));
+            KafkaWire.Cursor p2 = new KafkaWire.Cursor(body(second));
+            ok(p2.arrayCount(1) == 1 && "events".equals(p2.legacyString(false, 249))
+                    && p2.arrayCount(1) == 1 && p2.i32() == 0, "second produce partition");
+            ok(p2.i16() == 0 && p2.i64() == 1, "monotonic offset across TCP clients");
+            ok(p2.i64() == -1 && p2.i32() == 0, "second append time and throttle");
+            p2.atEnd();
+            ByteBuffer fetchSecond = call(consumer, 1, 4, 109, fetch(1));
+            KafkaWire.Cursor f2 = new KafkaWire.Cursor(body(fetchSecond));
+            ok(f2.i32() == 0 && f2.arrayCount(1) == 1
+                    && "events".equals(f2.legacyString(false, 249))
+                    && f2.arrayCount(1) == 1 && f2.i32() == 0, "second fetch partition");
+            ok(f2.i16() == 0 && f2.i64() == 2 && f2.i64() == 2
+                    && f2.arrayCount(128) == 0, "atomic snapshot watermarks");
+            byte[] secondBatch = f2.nullableBytes(65_536);
+            ok(secondBatch != null && ByteBuffer.wrap(secondBatch).getLong(0) == 1L
+                    && KafkaWire.parseBatches(secondBatch).size() == 1,
+                    "nonzero offset stored as CRC-valid record");
+            ok(ByteBuffer.wrap(original).getLong(0) == 0L, "source batch remains immutable");
+            f2.atEnd();
+            ByteBuffer noRecords = call(consumer, 1, 4, 110, fetch(2));
+            KafkaWire.Cursor f3 = new KafkaWire.Cursor(body(noRecords));
+            ok(f3.i32() == 0 && f3.arrayCount(1) == 1
+                    && "events".equals(f3.legacyString(false, 249))
+                    && f3.arrayCount(1) == 1 && f3.i32() == 0, "empty fetch partition");
+            ok(f3.i16() == 0 && f3.i64() == 2 && f3.i64() == 2
+                    && f3.arrayCount(128) == 0 && f3.nullableBytes(65_536) == null,
+                    "offset equals exclusive high watermark");
+            f3.atEnd();
+
             // An invalid control packet must close only its own connection.
             try (Socket malformed = new Socket("127.0.0.1", server.localPort())) {
                 malformed.setSoTimeout(3000);
