@@ -16,8 +16,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-        with:
-          persist-credentials: false
       - name: Assert checked-out PR head
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
