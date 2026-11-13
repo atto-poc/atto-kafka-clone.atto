@@ -10,19 +10,33 @@ use namespace guest;
 pub async routine main(): void {
   val listener = await network.listen_async("127.0.0.1", 19093);
   val socket = await listener.accept_async();
-  val List<int> length_bytes = [];
+  let mut List<int> length_bytes = [];
 
   // TCP can fragment a four-byte big-endian frame length into four reads.
   // An EOF, malformed length or cancellation must never issue a Kafka ACK.
   loop {
-    val chunk = await socket.read_bytes_async(4 - length_bytes.size);
+    val int remaining = 4 - length_bytes.size;
+    val chunk = await socket.read_bytes_async(remaining);
+    // A backend must never return more bytes than the stated maximum.
+    // Deny an invalid completion instead of overflowing the frame prefix.
+    if chunk.size > remaining; do
+      await socket.close_async();
+      await listener.close_async();
+      return;
+    fi
     if chunk.size == 0; do
       await socket.close_async();
       await listener.close_async();
       return;
     fi
     for (let int i = 0; i < chunk.size; i = i + 1) {
-      length_bytes.add(chunk[i]);
+      val int octet = chunk[i];
+      if octet < 0 || octet > 255; do
+        await socket.close_async();
+        await listener.close_async();
+        return;
+      fi
+      length_bytes.add(octet);
     }
 
     if length_bytes.size == 4; do
