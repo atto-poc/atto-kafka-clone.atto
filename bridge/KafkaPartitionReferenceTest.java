@@ -67,6 +67,18 @@ public final class KafkaPartitionReferenceTest {
         bad(() -> ref.append(corrupt), "bad CRC");
         bad(() -> ref.append(new byte[KafkaPartitionReference.MAX_BATCH_BYTES + 1]),
                 "oversized batch");
+        // Valid CRC does not authorize unsupported semantic batch types.
+        for (int flags : new int[] {1, 0x10, 0x20}) {
+            byte[] unsupported = original.clone();
+            ByteBuffer mutable = ByteBuffer.wrap(unsupported).order(ByteOrder.BIG_ENDIAN);
+            mutable.putShort(21, (short) flags);
+            CRC32C recomputed = new CRC32C();
+            recomputed.update(unsupported, 21, unsupported.length - 21);
+            mutable.putInt(17, (int) recomputed.getValue());
+            bad(() -> ref.append(unsupported), "unsupported attributes " + flags);
+        }
+        ok(ref.recordCount() == 2 && ref.retainedBytes() == 2 * original.length,
+                "failed semantic admission does not consume record or byte capacity");
         ok(ref.highWatermark() == 2L, "failed append does not advance offset");
         System.out.println("KAFKA_JAVA_PARTITION_REFERENCE=PASS checks=" + checks
                 + " atto_guest=NOT_EXECUTED");
