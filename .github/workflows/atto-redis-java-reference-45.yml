@@ -25,8 +25,11 @@ jobs:
           test "$(git hash-object "$base/reference/java/RedisJavaReference.java")" = ed74fdcfb358552bf688dca60500e23d45e6a7e4
           test "$(git hash-object "$base/reference/java/RedisJavaReferenceTest.java")" = 7139d0084a3b03ac899f3fe189b2582da84d650e
           echo 'SOURCE_REPO=ores-truffle-oreslang/atto-redis-clone.atto'
-          echo 'SOURCE_HEAD=b49ce662d8e73b2ac30178d4f96e78fb589bcc58'
-          echo 'BLOB_VERIFICATION=PASS (three Java files only; NOT full tree)'
+          echo 'SOURCE_HEAD=5112d447c2f50bbb96c8dec9e5b71e26980e0110'
+          test "$(git hash-object "$base/rust/src/bin/bench_resp_checked.rs")" = 0d5cbdf77c6025b527d321b04ba67b903997ea5b
+          test "$(git hash-object "$base/scripts/bench-java-reference.sh")" = e18de0d3945a74260bc4608cfa6a90b2597a72b9
+          echo 'BLOB_VERIFICATION=PASS (five files only; NOT full tree)'
+      - uses: dtolnay/rust-toolchain@stable
       - name: Compile independent Java NIO2 RESP2 reference
         run: |
           set -euo pipefail
@@ -39,3 +42,5 @@ jobs:
           echo 'ATTO_GUEST=NOT_EXECUTED'
           echo 'RUST_REFERENCE=NOT_EXECUTED'
           echo 'SCOPE=EXACT_JAVA_FILE_SUBSET'
+      - name: Check real Java TCP reference with Rust benchmark and exact-match replies
+        run: bash ci/atto-redis-reference-45/scripts/bench-java-reference.sh
