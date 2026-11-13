@@ -26,7 +26,10 @@ public final class KafkaPartitionReference {
         List<KafkaWire.Batch> parsed = KafkaWire.parseBatches(input);
         if (parsed.size() != 1 || parsed.get(0).recordCount() != 1
                 || parsed.get(0).lastOffsetDelta() != 0
-                || parsed.get(0).producerId() != -1) {
+                || parsed.get(0).producerId() != -1
+                || (parsed.get(0).attributes() & 0x37) != 0) {
+            // Compression (bits 0..2), transactional and control markers
+            // (bits 4..5) require semantics not implemented by this oracle.
             throw new KafkaWire.Malformed("only single non-idempotent records supported");
         }
         if (log.size() >= MAX_RECORDS || input.length > MAX_LOG_BYTES - usedBytes
