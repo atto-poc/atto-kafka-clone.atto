@@ -1,57 +1,61 @@
-# Atto Kafka architecture and invariants
+# Canonical Rust checker and native compiler passes
 
-## Ownership boundaries
+## Scope of the reconciled cyclic model
 
-- `BrokerSupervisor`: owns lifecycle, configuration, and children, never raw partition-state memory.
-- `ConnectionActor`: accepts framed Kafka requests, supports multiple outstanding correlation IDs; no offset authority.
-- `PartitionLeader`: sole semantic owner of offset allocation and append visibility.
-- `PartitionFollower`: independently durable replica; advances only by fenced leader epoch and valid log sequence.
-- `ReplicaFetcherActor`: pulls data, applies backpressure, reports progress.
-- `MetadataController`: KRaft quorum member for metadata and leader assignment.
-- `GroupCoordinator`: membership generation, assignment, consumer offsets.
-- `TransactionCoordinator`: producer IDs, epochs and transaction markers.
+`cyclic_v1` preserves the unique field-sensitive, cyclic ownership/loan dataflow
+from PR #2 alongside the merged V0 cleanup/MIR/shadow implementation. It is
+**not** an AttoLang parser, production integration, complete NLL checker, full
+AOT verifier or proof of guest execution. The original V0 and MIR V1 remain
+unchanged apart from documentation/module registration and still reject loops.
 
-Actor isolation is not equivalent to durability, consensus or client interoperability.
+Native Java, .NET, LLVM, Forge, Wasm and Cranelift compiler passes stay local for speed. They should reuse the same typed MIR graph while resolving types, effects, place identities and ownership, then perform CFG checking before lowering. A compiler may safely reject more programs than the Rust oracle; it must never silently accept a program the normative rules reject.
 
-## Critical safety invariants
+## IR invariants
 
-1. One semantic owner for mutable partition state; many immutable readers permitted through checked sharing.
-2. Partition offsets are 64-bit, strictly increasing per partition. No host adapter may invent them.
-3. A completed append must have a specified durability/ack policy. Do not equate leader ack and ISR ack.
-4. On a new leader epoch, old leader and stale actor generation must be fenced before any new commit.
-5. Consumer-visible high watermark is below or equal to every eligible ISR replica's durable/readable progress, under the protocol's rules.
-6. Group member generations and producer epochs reject stale operations.
-7. Cancellation and actor termination must drain physical loans, in-flight fsync and outstanding IPC before reclaim.
-8. Non-reentrant actor handlers + awaited I/O need explicit per-partition command admission and completion ordering.
-9. No unbounded mailbox, read buffer, socket wait, write queue, record batch or memory allocation.
-10. Corruption, truncated log, invalid CRC and missing key must fail deterministically and never silently succeed.
+- Place identity is (root, ordered field projections); sibling fields are disjoint, ancestor / descendant places overlap.
+  The producer must prove nominal layout disjointness. This is not a model for
+  arbitrary pointers, dynamic array indices, unions, overlapping slices or
+  user-supplied field IDs. All roots start initialized; allocation and cleanup
+  effects require a richer contract before compiler emission.
+- Compiler-minted LoanIds are globally unique per function CFG. Two shared loans can overlap; exclusive loans cannot overlap any live loan.
+- MAY-moved / MAY-loan state is unioned at joins; MUST-moved / MUST-loan state is intersected. A read is denied if **any** path moved the place. Reinitialize requires an exact definite move on **every** path.
+- Loan end / use requires the loan to be definitely active. Every terminal block must have released all loans. Explicit EndLoan instructions are required until a real NLL lifetime pass emits them.
+  `ReadThrough` accepts either loan mode; `WriteThrough` requires an exclusive
+  loan. `UseLoan` alone does not grant write access. Raw owner access cannot
+  bypass an overlapping loan.
+- Suspension with any possibly live loan is rejected. Future pinned-frame support needs a separate proof of lifetime, frame retention and cancellation cleanup.
+- Transfers are whole-root only and require authenticated Sendable-like evidence, and cannot overlap any loan.
+- The frontend is trusted for type / effect facts in this preliminary API; a forged is_copy or is_transferable bit **invalidates any safety claim**. Strict mode must independently validate provenance and prove a complete mapping from real typed MIR and emitted operations.
+- Unsupported operations (FFI escape, closures, reborrows, destructors with effects, partial moves with custom Drop, actor critical regions and abnormal exits) must be **rejected by adapters**, not omitted. A synthetic graph alone is not guest proof.
+- Bounded graph size, projection depth, and dataflow work guard resource exhaustion. Malformed/orphan CFG nodes fail closed.
+  Root/loan zero IDs and duplicate edges are rejected. All vector-length budgets
+  are preflighted before operation scanning. The queue has at most one pending
+  entry per block. Work charges include state/loan scans and joins, not merely
+  iteration counts; retained incoming-state facts and transient join clones are
+  separately bounded. Budget exhaustion returns an error, never a partial report.
 
-## Storage format
+## Executed local integration evidence
 
-Kafka magic-2 record batches: baseOffset:int64, batchLength:int32, partitionLeaderEpoch:int32,
-magic:int8, CRC32C:uint32, attributes:int16, lastOffsetDelta:int32, timestamps,
-producerId:int64, producerEpoch:int16, baseSequence:int32, recordsCount:int32, records.
-The CRC32C covers bytes starting at the attributes field (header offset 21) through
-the end of the batch. See upstream Kafka message-format documentation.
+The combined debug suite executes **108 Rust library/model tests**: 70 existing
+V0/MIR/shadow/budget tests and 38 cyclic-model tests (21 inherited, 17 added).
+The added cases exercise read-only versus exclusive loan access, ended-loan
+denial, repeated loan scopes, loop use-after-move, move/reinitialization loops,
+late predecessor joins, nested/sibling projections and independent work/memory
+budgets. Strict Clippy passes after replacing the inherited complex return tuple
+with a named validation result. Release/format results are recorded in the PR.
 
-On-disk segment files, offset/time indexes, atomic manifest replacement, recovery
-and retention remain **unimplemented**, and are separate from the host-only binary
-validator added in this foundation.
+This does not certify any backend's borrow checker. The cyclic model has no
+cleanup-order proof, typed-MIR completeness envelope, shared-region promotion,
+authenticated actor-domain lease, singleton, symbol or runtime revocation model.
+Do not feed its success into V0's `Proof`, or replace a compiler rejection with
+success from a lossy translation. These gaps remain required integration work.
 
-## KRaft vs partition replication
+## Required follow-up contracts
 
-Controllers use Raft for metadata quorum. Data partitions use Kafka-style leaders,
-followers, fetch replication, ISR membership and high watermarks. Do not run a
-Raft consensus group for every partition, and do not mark Kafka data replication
-ready from metadata-quorum tests.
+1. Versioned schema with source-unit, function, type-layout, alias provenance, effect, owner-domain, actor generation, loan and instruction identity. Bind every operation to compiler-produced typed MIR.
+2. Exact source->CFG inventory and CFG->emitted code forward/reverse verification, including exceptional, cancellation and drop edges.
+3. Nonlexical lifetime region inference, reborrows, two-phase borrows, branch-local loans, mutable container access and pinned-frame suspension.
+4. A fixed shared conformance corpus with positive/negative guest sources, diagnostic codes and provenance receipts. Compare the canonical checker against Java/C#/C++ fast paths on identical IR.
+5. CI must retain exact source/head SHA, Rust version, test steps, artifacts and provenance. No parser-only, synthetic, zero-step or host-only checks may be called certified compiled AttoLang guest results.
 
-## Native-Atto runtime gates
-
-- async TCP listen/accept/read/write with deadlines and cancellation
-- portable Bytes/byte buffers and big-endian codec; zero-copy borrowed slices
-- actor-owned async file append/read/fsync, directory fsync and atomic rename
-- quota-bound mailboxes, per-actor heaps/stacks, cooperative checkpoints
-- sealed `state{}`, critical state loans and epoch-checked shared handles
-- precise compiler/guest/backend identity for Java, LLVM, .NET, Wasm, Forge
-
-Until these execute, the repository is an implementation *foundation*, not a working broker.
+Related work: LLVM #1556/#1557, conformance #614/#615/#522, Java #2499 and .NET #419.

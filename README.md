@@ -1,49 +1,48 @@
-# Atto Kafka Clone
+# AttoLang canonical borrow checker (Rust)
 
-An AttoLang-first implementation of a Kafka-compatible partitioned event log, developed **entirely in this repository**.
+This repository hosts the **shared ownership verification core** for AttoLang. The language contract is canonical, but the fast compiler implementation remains local to each backend: Java/GraalVM, .NET/C#, LLVM/C++, Wasm, and Cranelift/Rust. Forge and the remaining oreslang-source.* compilers are additional conformance targets.
 
-## Verified status
+## Hybrid compiler architecture
 
-**EXPERIMENTAL / NOT A KAFKA REPLACEMENT.** This repository is being implemented in stages. Documentation and `.atto` source contracts are **not** evidence of native compilation, network interoperability, durable writes, or distributed consensus. Host-only protocol tests do not count as Atto guest execution. No conformance, throughput, replication, or exactly-once guarantees may be claimed without executed evidence at a pinned source/compiler SHA.
+Compiler-local type inference, ownership state changes and CFG construction can happen **in the same pass**. Repeated serialization, re-parsing and an external Rust process per function are not required. The shared Rust checker is used for independent proof, complex or unknown flows, and differential conformance; only equivalence-proven local fast paths may bypass its per-function invocation. When a local and canonical result disagree, fail closed.
 
-| Gate | Status |
-| --- | --- |
-| Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
-| Kafka TCP wire parser | NOT_EXECUTED until executable bridge tests |
-| Atto-owned durable log + fsync | NOT_IMPLEMENTED |
-| Official Kafka producer/consumer interoperability | NOT_EXECUTED |
-| KRaft metadata quorum | NOT_IMPLEMENTED |
-| Replica ISR/leader fencing | NOT_IMPLEMENTED |
-| Transactions/security/compaction | NOT_IMPLEMENTED |
+See [hybrid integration design](docs/HYBRID_COMPILER_INTEGRATION.md).
 
-## Architecture
+## Current implementation
 
-- **AttoLang actors own the state** for partitions, connections, replica fetchers, group coordination and metadata controllers.
-- One logical writer per partition; immutable record buffers use explicit owned moves or borrow-checked shared handles.
-- Kafka partition leaders and followers are distinct from the Raft quorum that manages KRaft metadata.
-- Network framing and file syscalls may initially use narrow host-only adapters until Atto native capabilities execute. **No host-side partition state or fake successful acks.**
-- Actor mailbox quotas, non-reentrancy across suspension, generation fencing and cancellation-safe recovery are mandatory.
-- All code, tests, docs, CI scripts, demos and deploy manifests live in this repository.
+`actor_arena_ref32_v1` models nonzero 32-bit arena-relative offsets, per-actor/arena/generation identity, allocation extents and alignment, overflow-denial, and stale-retirement rejection. Its independent Rust tests are **model-only**: there is no actual native heap, pointer, physical shared-memory guard, compiler lowering, or quiescence proof in this module. Backend integrations must retain arena/domain/generation metadata outside the 32-bit guest offset, verify each access, and separately enforce loan and physical-retirement rules.
 
-See `docs/ARCHITECTURE.md`, `docs/CONFORMANCE.md` and `docs/ROADMAP.md`.
 
-## Run the executed host-only protocol tests
+`src/lib.rs` implements a deterministic, bounded **V0 CFG ownership oracle** with move/copy/drop, shared/exclusive loans, task capture Copy and Send distinctions, conservative suspension and actor-hop fences, branch joins, and exit cleanup-order proposals. It is intentionally not a complete compiler or actor lifetime checker.
 
-`bash scripts/test-host-wire.sh` (JDK 21+) compiles the strict Kafka wire codec, 40+ adversarial assertions, deterministic fuzz and a real loopback ApiVersions TCP handshake. The probe is **not a Kafka broker** and never acknowledges Produce/Fetch. Optional manual invocation: compile bridge sources with `javac --release 21`, then run `KafkaProtocolProbe 19092` on loopback.
+`cyclic_v1` reconciles the field-sensitive loop analysis from PR #2 without
+replacing V0 or its typed-MIR/shadow contracts. It supports nominal field
+projections, MAY/MUST joins, checked move/reinitialization loops, compatible
+readers and exclusive writes through live loans. Preflight graph limits,
+deduplicated work queues, charged analysis work and retained-state limits bound
+the checker. This model has **no destructor cleanup plan or complete MIR
+inventory wrapper** yet; a successful report cannot authorize lowering a V0
+program that V0 rejects. See [cyclic model boundaries](docs/ARCHITECTURE.md).
 
-## Run a real Atto actor guest (requires compiler checkout)
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+cargo test --all-targets --locked --release
+```
 
-`bash scripts/run-atto-actor-smoke.sh /absolute/oreslang-source.java`
+No external Rust dependencies are required. The reconciled baseline has executed local Rust tests; see [integration evidence and remaining work](docs/INTEGRATION_BASELINE.md). These are library/model tests, **not guest compiler certification**. The crate does not parse .atto, verify type trait/layout provenance, prove pinned continuations, or integrate into production backend code generation. V0/MIR V1 still reject cyclic CFGs. Do not promote host-only assertions to guest compiler certification.
 
-The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. This test is NOT_EXECUTED until receipts exist.
+V0 preflights a cumulative 100,000-operation limit as well as per-block and
+edge limits, before semantic scanning or shadow publication. MIR uses the same
+cumulative limit. Boundary tests admit exactly 100,000 operations and reject
+100,001. An independent straight-line specification checks both solvers against
+all 66,430 sequences of zero through five operations over nine read/write,
+loan, drop and suspension operations. This exhausts that finite subset only;
+it does not certify arbitrary loops, projections, compiler adapters or guests.
 
-## Safety
+V0 now also distinguishes actor-owned mailbox moves and Copy+Send snapshots from explicit immutable publication and runtime-owned guarded promotion. A three-phase actor-mail transaction (`ActorSendPrepare`, `ActorSendCommit`, `ActorSendAbort`) models exclusive pending-owner escrow and sender rollback across CFG paths; it does **not** implement actual mailbox admission or runtime cancellation fencing. These are **static ownership handoff preflights**, not shared memory access grants or proof of actual per-actor heap placement. See [actor/shared ownership boundaries](docs/ACTOR_SHARED_OWNERSHIP_BOUNDARIES_V1.md) and [the dedicated negative tests](tests/actor_shared_boundaries_v1.rs).
 
-Development endpoints must bind `127.0.0.1` only. No public listener until TLS, authentication, authorization, quotas and failure handling are implemented and tested.
+`mir_v1::verify_mir_with_shadow_v0` validates the full operation inventory and input budgets before canonical verification, and publishes observations only after the entire CFG succeeds. Native compiler adapters remain responsible for independently deriving the complete typed inventory.
 
-## References
-
-- Apache Kafka protocol: https://kafka.apache.org/protocol.html
-- Kafka record batch format: https://apache.googlesource.com/kafka/+/HEAD/docs/implementation/message-format.md
-
-Apache Kafka is a trademark of the Apache Software Foundation. This is an independent compatibility project.
+Related work: [AttoLang shared conformance](https://github.com/ores-truffle-oreslang/oreslang-platform-conformance/pull/646) and [broader Rust static analysis](https://github.com/ores-truffle-oreslang/oreslang-static-analysis.rs).

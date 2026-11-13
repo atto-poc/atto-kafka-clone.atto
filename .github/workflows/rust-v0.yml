@@ -1,0 +1,52 @@
+name: Canonical borrow checker (Rust models)
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout immutable original PR head (not synthetic merge ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact source HEAD and root tree before any Rust test
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          echo "checked_out_commit=$EXPECTED_HEAD"
+          echo "checked_out_root_tree=$(git rev-parse 'HEAD^{tree}')"
+          echo "HOST_RUST_MODEL_ONLY=1"
+          echo "COMPILER_GUEST_PARITY=NOT_VERIFIED"
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.99.1"
+          components: clippy,rustfmt
+      - name: Verify Rust versions
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          cargo fmt --version
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run Rust unit tests (locked)
+        run: cargo test --all-targets --locked
+      - name: Run optimized Rust unit tests (locked)
+        run: cargo test --all-targets --locked --release
