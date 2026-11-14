@@ -1,0 +1,12 @@
+ci/net-runtime-507/src/ActorRuntime.cs	1e93fe140ef6cad6f12fba3490729175e225552a
+ci/net-runtime-507/src/ActorScalarFrameAbiV1.cs	1ff00aabb0358ff42b4d0082a1c20efca29b792a
+ci/net-runtime-507/src/ActorShardColumns.cs	493e5cb421c205bab2cfe0175412fa2d1863bd10
+ci/net-runtime-507/src/AotPublicTypeCatalog.cs	0739e6844cc58d35962f9f2a54817fab95123c25
+ci/net-runtime-507/src/BatchedCheckpointV1.cs	40c471d2e5f8ea38054b160d8e697b1fb21a5f55
+ci/net-runtime-507/src/BoundedDemandI64Port.cs	8460a42f77d6ad4403d760aacb9afafb2b002631
+ci/net-runtime-507/src/DurableCommandWireV1.cs	304ef035967c315502cd3584265fd2c39311b759
+ci/net-runtime-507/src/GeneratorFrameV1.cs	24a59e558b4b0821d133349c2f6b195c4cc814cb
+ci/net-runtime-507/src/HostCapabilityIoLifecycleV1.cs	552b13e7f86c79a35ff2de14e5437b9bb4ed8e7a
+ci/net-runtime-507/src/HostTaskObservationScope.cs	e427fd8c0800ad3f84c3a03c93bb94b30f3b5894
+ci/net-runtime-507/src/LiteralGeneratorActivationV1.cs	1e86e2ffa3450bb1c9621187811c5b961256255e
+ci/net-runtime-507/src/NativeTraceContinuationV1.cs	d9dc1d76d9a5ee4669186a1621afb9f15e3f0d31
