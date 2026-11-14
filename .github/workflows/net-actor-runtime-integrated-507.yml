@@ -1,0 +1,70 @@
+name: Private .NET integrated actor runtime 38-blob NativeAOT
+on:
+  push:
+    branches:
+      - ci/net-actor-runtime-integrated-507-20261113
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integrated-nativeaot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Exact carrier head
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify all copied source and test blobs, not just a manifest claim
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          echo 'SOURCE_PR_HEAD=88945ff01ace5d236198d38b253cb1b53f568b0c'
+          echo "CARRIER_HEAD=$(git rev-parse HEAD)"
+          echo "CARRIER_TREE=$(git rev-parse 'HEAD^{tree}')"
+          n=0
+          for m in ci/net-runtime-507/blob-manifest-{0,1,2,3}.tsv; do
+            test -s "$m"
+            while IFS=$'\t' read -r path sha; do
+              test -n "$path" && test -n "$sha"
+              actual="$(git hash-object "$path")"
+              test "$actual" = "$sha" || { echo "MISMATCH $path"; exit 1; }
+              n=$((n+1))
+            done < "$m"
+          done
+          test "$n" -eq 38
+          git diff --quiet
+          echo "INTEGRATED_NET_EXACT_38_BLOBS=PASS"
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compile and execute real integrated actor runtime selftests
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet run --project ci/net-runtime-507/ActorRuntimeGate.csproj -c Release
+          echo 'NET_INTEGRATED_ACTOR_RUNTIME_MANAGED=PASS'
+      - name: NativeAOT compile and execute integrated runtime same source
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish ci/net-runtime-507/ActorRuntimeGate.csproj \
+            -c Release -r linux-x64 -p:PublishAot=true \
+            -o .build/net-integrated-507
+          test -x .build/net-integrated-507/ActorRuntimeGate
+          file .build/net-integrated-507/ActorRuntimeGate
+          sha256sum .build/net-integrated-507/ActorRuntimeGate
+          .build/net-integrated-507/ActorRuntimeGate
+          echo 'NET_INTEGRATED_ACTOR_RUNTIME_NATIVEAOT=PASS'
+      - name: Evidence class
+        shell: bash
+        run: |
+          echo 'EVIDENCE=INTEGRATED_HOST_ACTOR_RUNTIME_ONLY'
+          echo 'COMPILER_GENERATED_GUEST=NOT_EXECUTED'
+          echo 'FULL_DOTNET_COMPILER=NOT_MIRRORED'
+          echo 'THREE_BACKEND_BROKER_PARITY=NOT_CERTIFIED'
