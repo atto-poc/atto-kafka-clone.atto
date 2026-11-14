@@ -1,0 +1,69 @@
+name: Private LLVM actor drain three-blob native test
+on:
+  push:
+    branches:
+      - ci/llvm-actor-drain-1773-20261113
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm-actor-drain-exact-blob:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout carrier exact head
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify only three exact private source blobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          echo 'LLVM_SOURCE_PR_HEAD=9b2ea7a60b8219680d0991db2113b65adcccc7c4'
+          echo "CARRIER_HEAD=$(git rev-parse HEAD)"
+          echo "CARRIER_TREE=$(git rev-parse 'HEAD^{tree}')"
+          test "$(git hash-object 'ci/llvm-actor-drain-1773/include/oreslang/runtime/NativeActorMailbox.h')" = '6ea8a5fc1c8a953e61ce0d837278950276756f8b'
+          test "$(git hash-object 'ci/llvm-actor-drain-1773/src/NativeActorMailbox.c')" = 'a5cbb08a22b67cb0c166db83a77018df83f73dde'
+          test "$(git hash-object 'ci/llvm-actor-drain-1773/tests/native_actor_mailbox_test.c')" = '6791fa1f8855c6eb89e5bbbbb2a6ebbc10c5a15c'
+          git diff --quiet
+          echo 'THREE_BLOBS_EXACT_GIT_SHA=PASS'
+      - name: Compile and execute native FIFO plus drain tests with GCC and Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/llvm-actor-drain
+          for compiler in gcc clang; do
+            "$compiler" --version | head -n 1
+            "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread \
+              -I ci/llvm-actor-drain-1773/include \
+              ci/llvm-actor-drain-1773/src/NativeActorMailbox.c \
+              ci/llvm-actor-drain-1773/tests/native_actor_mailbox_test.c \
+              -o ".build/llvm-actor-drain/test-$compiler"
+            ".build/llvm-actor-drain/test-$compiler"
+          done
+          echo 'LLVM_NATIVE_ACTOR_DRAIN_CARRIER=PASS compilers=gcc,clang'
+      - name: LLVM Clang address and undefined behavior sanitizers
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I ci/llvm-actor-drain-1773/include \
+            ci/llvm-actor-drain-1773/src/NativeActorMailbox.c \
+            ci/llvm-actor-drain-1773/tests/native_actor_mailbox_test.c \
+            -o .build/llvm-actor-drain/test-sanitized
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+            UBSAN_OPTIONS=halt_on_error=1 \
+            .build/llvm-actor-drain/test-sanitized
+          echo 'LLVM_NATIVE_ACTOR_DRAIN_ASAN_UBSAN=PASS'
+      - name: Classify scope without claiming Atto source compiler parity
+        shell: bash
+        run: |
+          echo 'EVIDENCE=HOST_NATIVE_C_MAILBOX_ONLY'
+          echo 'FULL_COMPILER_TREE=NOT_MIRRORED'
+          echo 'ATTO_GUEST_COMPILATION=NOT_EXECUTED'
+          echo 'JAVA_LLVM_NET_GUEST_PARITY=NOT_CERTIFIED'
