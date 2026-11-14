@@ -1,0 +1,60 @@
+name: Private .NET actor mailbox exact-blob NativeAOT test
+on:
+  push:
+    branches:
+      - ci/net-actor-drain-507-20261113
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  net-actor-mailbox-nativeaot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private carrier exact head
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact mirrored C# source and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          echo 'NET_SOURCE_PR_HEAD=88945ff01ace5d236198d38b253cb1b53f568b0c'
+          echo "CARRIER_SHA=$(git rev-parse HEAD)"
+          echo "CARRIER_TREE=$(git rev-parse 'HEAD^{tree}')"
+          test "$(git hash-object 'ci/net-actor-drain-507/ActorMailbox.cs')" = 'fe23a63902b742120a25e60843cefb3d7ed99748'
+          test "$(git hash-object 'ci/net-actor-drain-507/ActorMailboxBoundsSelfTest.cs')" = '246f70baba868026c5c4cd2dad8f26f754e7fb2f'
+          git diff --quiet
+          echo 'NET_MAILBOX_TWO_BLOBS_SHA_VERIFIED=PASS'
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compile and run actual C# mailbox tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet run --project ci/net-actor-drain-507/ActorMailboxGate.csproj -c Release
+      - name: Compile real Linux .NET NativeAOT and run verified mailbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish ci/net-actor-drain-507/ActorMailboxGate.csproj \
+            -c Release -r linux-x64 -p:PublishAot=true \
+            -o .build/net-actor-drain-507
+          test -x .build/net-actor-drain-507/ActorMailboxGate
+          file .build/net-actor-drain-507/ActorMailboxGate
+          sha256sum .build/net-actor-drain-507/ActorMailboxGate
+          .build/net-actor-drain-507/ActorMailboxGate
+          echo 'NET_NATIVE_AOT_HOST_MAILBOX_EXECUTED=PASS'
+      - name: Explicitly fence parity claim
+        shell: bash
+        run: |
+          echo 'EVIDENCE=MAILBOX_CSHARP_AND_NATIVE_AOT_HOST_ONLY'
+          echo 'FULL_NET_COMPILER=NOT_MIRRORED'
+          echo 'SOURCE_ACTOR_PIPE=NOT_EXECUTED'
+          echo 'CROSS_BACKEND_BROKER_PARITY=NOT_CERTIFIED'
