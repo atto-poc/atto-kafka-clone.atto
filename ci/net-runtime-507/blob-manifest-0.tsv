@@ -1,0 +1,12 @@
+ci/net-runtime-507/src/ActorArena.cs	2f269551cf871fb4936c1a3d3c31cd6f3e686671
+ci/net-runtime-507/src/ActorArenaBudget.cs	f725f9644782c0210b47e13412f8fd1bcf429a02
+ci/net-runtime-507/src/ActorCooperationMeter.cs	7b7f567a78037370669d0b63bc8a62ddea475bd9
+ci/net-runtime-507/src/ActorDispatchDomains.cs	05908d0be11324b204b8cb96d70cbbc351e8170e
+ci/net-runtime-507/src/ActorExecutionContext.cs	8c402fae3bda2d52579550b34884e3367b7dddb9
+ci/net-runtime-507/src/ActorExecutionStack.cs	53170d0e239a093b06903e684d773884744e5eba
+ci/net-runtime-507/src/ActorFrameStorage.cs	42fb88d275b12b538d87f124c89aeaa8fe1fd0f4
+ci/net-runtime-507/src/ActorIoEnvelope.cs	808d6f9453f87c30159aca9aa3a614cc27a5cc7c
+ci/net-runtime-507/src/ActorIsolationAccessV1.cs	546428570f797296cc3d1f527baa07fca6b6b7aa
+ci/net-runtime-507/src/ActorMailbox.cs	fe23a63902b742120a25e60843cefb3d7ed99748
+ci/net-runtime-507/src/ActorNativeArena.cs	f9e402f3c9e6746fe65f3860108c1f4ee16a2217
+ci/net-runtime-507/src/ActorPubSub.cs	968f0d870c88aaa379b2a01cb68cf3b4bcbe117b
