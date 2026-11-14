@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
-          echo 'SOURCE_PR_HEAD=c49c3a18d60e4f68209c866061d0b81a91d8c9d0'
+          echo 'SOURCE_PR_HEAD=9b55028e0880c3f1fe1eb5356d34a151226d9fa1'
           echo "CARRIER_HEAD=$(git rev-parse HEAD)"
           echo "CARRIER_TREE=$(git rev-parse 'HEAD^{tree}')"
           n=0
