@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
-          echo 'SOURCE_PR_HEAD=88945ff01ace5d236198d38b253cb1b53f568b0c'
+          echo 'SOURCE_PR_HEAD=c49c3a18d60e4f68209c866061d0b81a91d8c9d0'
           echo "CARRIER_HEAD=$(git rev-parse HEAD)"
           echo "CARRIER_TREE=$(git rev-parse 'HEAD^{tree}')"
           n=0
@@ -56,10 +56,10 @@ jobs:
           dotnet publish ci/net-runtime-507/ActorRuntimeGate.csproj \
             -c Release -r linux-x64 -p:PublishAot=true \
             -o .build/net-integrated-507
-          test -x .build/net-integrated-507/ActorRuntimeGate
-          file .build/net-integrated-507/ActorRuntimeGate
-          sha256sum .build/net-integrated-507/ActorRuntimeGate
-          .build/net-integrated-507/ActorRuntimeGate
+          test -x .build/net-integrated-507/Ores.Net.Runtime
+          file .build/net-integrated-507/Ores.Net.Runtime
+          sha256sum .build/net-integrated-507/Ores.Net.Runtime
+          .build/net-integrated-507/Ores.Net.Runtime
           echo 'NET_INTEGRATED_ACTOR_RUNTIME_NATIVEAOT=PASS'
       - name: Evidence class
         shell: bash
