@@ -169,6 +169,15 @@ public final class KafkaWireTest {
         System.arraycopy(batch, 0, two, 0, batch.length);
         System.arraycopy(batch, 0, two, batch.length, batch.length);
         ok(KafkaWire.parseBatches(two).size() == 2, "concatenated batches");
+        byte[] overflowOffset = batch.clone();
+        ByteBuffer.wrap(overflowOffset).order(ByteOrder.BIG_ENDIAN).putLong(0, Long.MAX_VALUE);
+        ByteBuffer.wrap(overflowOffset).order(ByteOrder.BIG_ENDIAN).putInt(23, 1);
+        recalcCrc(overflowOffset);
+        bad(() -> KafkaWire.parseBatches(overflowOffset), "CRC-valid batch offset overflow");
+        byte[] maxOffset = batch.clone();
+        ByteBuffer.wrap(maxOffset).order(ByteOrder.BIG_ENDIAN).putLong(0, Long.MAX_VALUE);
+        ok(KafkaWire.parseBatches(maxOffset).get(0).baseOffset() == Long.MAX_VALUE,
+                "maximum non-overflowing batch base offset");
         byte[] corrupt = batch.clone(); corrupt[corrupt.length - 2] ^= 1;
         bad(() -> KafkaWire.parseBatches(corrupt), "CRC32C corruption");
         byte[] malformedRecord = batch.clone();
