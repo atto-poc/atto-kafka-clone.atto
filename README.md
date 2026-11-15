@@ -8,10 +8,11 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 
 | Gate | Status |
 | --- | --- |
-| Atto actor partition smoke | NOT_EXECUTED until compiler-backed guest test |
+| Atto actor partition smoke | **EXECUTED_PASS**: 4 Java/GraalVM JUnit tests, [private CI #43102868051](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43102868051), audited 362-blob compiler subset |
 | Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
 | Atto-owned durable log + fsync | NOT_IMPLEMENTED |
-| Official Kafka producer/consumer interoperability | NOT_EXECUTED (experimental loopback adapter is not verified Atto execution) |
+| Official Kafka Java producer/consumer via host-only test double | HOST_ONLY_EXECUTED_PASS: 128 records at e93707e7 (not a real Atto guest) |
+| Official Kafka producer/consumer via REAL Atto actor | **EXECUTED_PASS**: 128-record acceptance [CI #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428) and **1,000-record stress PASS** [CI #43104031670](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43104031670), with exact binary keys/values/headers; NOT full compiler-tree certified |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
@@ -49,7 +50,7 @@ and a clear separation between test-only Java guest doubles and real AttoLang.
 
 `bash scripts/run-atto-actor-smoke.sh /absolute/oreslang-source.java`
 
-The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. This test is NOT_EXECUTED until receipts exist.
+The script requires a **built** Java/GraalVM compiler and conformance classpath from that checkout. It compiles the trusted guest launcher, runs `guest/partition_actor_smoke.atto` and diffs against its expected stdout. A compiler failure remains a failure; no mock guest is used. Real compiler-backed actor execution passed in the linked private CI carrier; this local checkout script still requires its own exact-head execution receipt.
 
 ## Safety
 
@@ -67,3 +68,20 @@ This reference is **volatile and unauthenticated**: no WAL/fsync, groups, transa
 - Kafka record batch format: https://apache.googlesource.com/kafka/+/HEAD/docs/implementation/message-format.md
 
 Apache Kafka is a trademark of the Apache Software Foundation. This is an independent compatibility project.
+
+## Real guest admission and pinning
+
+The authoritative compiler-backed Java JUnit test lives in
+`tests/compiler/AttoKafkaCompilerGuestCanaryTest.java`; see
+[real-guest admission](docs/REAL_ATTO_JAVA_GUEST_GATE.md).
+The real broker preflight requires a **clean, exact pinned compiler SHA** and
+rebuilds that compiler from source; it does not accept stale `target/classes`.
+
+```bash
+compiler=/absolute/path/to/oreslang-source.java
+export ATTO_COMPILER_EXPECTED_HEAD="$(git -C "$compiler" rev-parse HEAD)"
+bash scripts/test-official-kafka-clients-real-atto.sh "$compiler" 19092 128
+```
+
+A compiler build, actor fixture, or TCP protocol failure is an explicit
+failure. The test-only Java guest double is never substituted for real Atto.

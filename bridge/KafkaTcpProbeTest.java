@@ -55,7 +55,7 @@ public final class KafkaTcpProbeTest {
         if (client == null) throw new AssertionError("probe did not start");
         try (Socket socket = client) {
             socket.setSoTimeout(2500);
-            for (int v : new int[]{0, 3}) {
+            for (int v : new int[]{0, 3, 4}) {
                 socket.getOutputStream().write(KafkaWire.requestFrame(apiVersions(v, 71 + v)));
                 socket.getOutputStream().flush();
                 byte[] response = KafkaWire.readFrame(socket.getInputStream());
@@ -67,6 +67,6 @@ public final class KafkaTcpProbeTest {
                 else require((response[6] & 0xff) == 2, "compact one-element API array");
             }
         }
-        System.out.println("HOST_ONLY_KAFKA_TCP_APIVERSIONS_PASS versions=0,3 ATTO_GUEST=NOT_EXECUTED");
+        System.out.println("HOST_ONLY_KAFKA_TCP_APIVERSIONS_PASS versions=0,3,4 ATTO_GUEST=NOT_EXECUTED");
     }
 }

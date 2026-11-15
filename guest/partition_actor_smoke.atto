@@ -1,20 +1,22 @@
 // Compiler-backed Atto actor smoke candidate. No TCP or disk persistence.
 // The actor alone owns the log map and determines append sequence.
-// Uses the legacy actor field model supported by the current Java/GraalVM branch.
+// Uses the legacy actor field model; actual compiler-backed guest still unverified.
+// Array<string> .add/.get are covered by independent compiler Java guest tests,
+// whereas Map<int,string> is intentionally not a supported typed-map domain.
 // Upgrade to sealed state{} / critical handle_state only after executed compiler evidence.
 define actor KafkaPartitionSmoke as
-  let Map<int,string> records;
+  let mut Array<string> records;
   let int next_offset = 0;
   let bool expecting_record = false;
 
   on_start(): void {
-    self.records = ~map<int,string>();
+    self.records = new Array<string>();
     return;
   }
 
   receive(ActorMail<string> mail): void {
     if self.expecting_record; do
-      self.records.set(self.next_offset, mail.value);
+      self.records.add(mail.value);
       self.next_offset = self.next_offset + 1;
       self.expecting_record = false;
       self.send("APPENDED");
@@ -25,20 +27,18 @@ define actor KafkaPartitionSmoke as
       return;
     fi
     if mail.value == "FETCH0"; do
-      val Option<string> record = self.records.get_optional(0);
-      if record.is_none(); do
+      if self.next_offset == 0; do
         self.send("MISSING");
       else
-        self.send(record.unwrap());
+        self.send(self.records.get(0));
       fi
       return;
     fi
     if mail.value == "FETCH1"; do
-      val Option<string> record = self.records.get_optional(1);
-      if record.is_none(); do
+      if self.next_offset <= 1; do
         self.send("MISSING");
       else
-        self.send(record.unwrap());
+        self.send(self.records.get(1));
       fi
       return;
     fi

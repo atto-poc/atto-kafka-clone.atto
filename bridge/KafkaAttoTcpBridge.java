@@ -206,7 +206,7 @@ public final class KafkaAttoTcpBridge {
     /** ApiVersions advertises only the exact implemented subset; no fake capabilities. */
     public static byte[] versions(KafkaWire.Request request) throws KafkaWire.Malformed {
         KafkaRequests.apiVersions(request);
-        final int[][] apis = {{0, 3, 3}, {1, 4, 4}, {2, 1, 1}, {3, 0, 0}, {18, 0, 3}};
+        final int[][] apis = {{0, 3, 3}, {1, 4, 4}, {2, 1, 1}, {3, 1, 1}, {18, 0, 4}};
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         KafkaWire.putI16(out, 0);
         boolean flexible = request.apiVersion() >= 3;
@@ -227,18 +227,21 @@ public final class KafkaAttoTcpBridge {
             throws IOException {
         if (request.apiKey() == 18) return versions(request);
 
-        if (compatible(request, 3, 0)) {
+        if (compatible(request, 3, 0) || compatible(request, 3, 1)) {
             KafkaRequests.Metadata meta = KafkaRequests.metadataV0(request.body());
             if (!meta.allTopics() && !meta.topics().isEmpty()
                     && (meta.topics().size() != 1 || !TOPIC.equals(meta.topics().get(0))))
                 throw new KafkaWire.Malformed("only events topic exists");
-            return KafkaWire.responseFrame(request,
-                    KafkaResponses.metadataV0(TOPIC, PARTITION, "127.0.0.1", port, NODE));
+            return KafkaWire.responseFrame(request, request.apiVersion() == 0
+                    ? KafkaResponses.metadataV0(TOPIC, PARTITION, "127.0.0.1", port, NODE)
+                    : KafkaResponses.metadataV1(TOPIC, PARTITION, "127.0.0.1", port, NODE));
         }
         if (compatible(request, 0, 3)) {
             KafkaRequests.Produce produce = KafkaRequests.produceV3(request.body());
             if (produce.transactionalId() != null)
                 throw new KafkaWire.Malformed("transactions unsupported");
+            if (produce.acks() == -1)
+                throw new KafkaWire.Malformed("acks=all unsupported without ISR replication");
             if (produce.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only one topic/partition supported");
             KafkaRequests.ProducedPartition p = produce.partitions().get(0);
@@ -314,7 +317,8 @@ public final class KafkaAttoTcpBridge {
                 }
             }
         } catch (IOException rejected) {
-            System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName());
+            System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName()
+                    + " reason=" + String.valueOf(rejected.getMessage()));
         }
     }
 

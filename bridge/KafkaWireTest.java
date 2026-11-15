@@ -143,6 +143,14 @@ public final class KafkaWireTest {
         KafkaWire.Request flexible = KafkaWire.decodeRequest(request(18, 3, 42, v3.toByteArray()));
         ok(flexible.flexible() && flexible.correlationId() == 42, "flexible v3 request header");
         KafkaRequests.apiVersions(flexible);
+        byte[] v4req = request(18, 4, 43, v3.toByteArray());
+        KafkaWire.Request flexibleV4 = KafkaWire.decodeRequest(v4req);
+        KafkaRequests.apiVersions(flexibleV4);
+        ok(flexibleV4.flexible() && flexibleV4.correlationId() == 43,
+                "ApiVersions v4 flexible request admitted");
+        byte[] v4response = KafkaAttoTcpBridge.versions(flexibleV4);
+        ok(ByteBuffer.wrap(v4response).order(ByteOrder.BIG_ENDIAN).getInt(4) == 43,
+                "ApiVersions v4 response header correlation preserved");
         byte[] v3response = KafkaProtocolProbe.respond(request(18, 3, 42, v3.toByteArray()));
         ByteBuffer v3buf = ByteBuffer.wrap(v3response).order(ByteOrder.BIG_ENDIAN);
         ok(v3buf.getInt(4) == 42, "v3 correlation in response header");
@@ -245,6 +253,28 @@ public final class KafkaWireTest {
                 "Metadata ISR");
         metadataResponse.atEnd();
 
+        KafkaWire.Cursor metadataV1 = new KafkaWire.Cursor(
+                KafkaResponses.metadataV1("events", 0, "127.0.0.1", 9092, 1));
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 broker count/id");
+        ok("127.0.0.1".equals(metadataV1.legacyString(false, 128))
+                && metadataV1.i32() == 9092
+                && metadataV1.legacyString(true, 128) == null,
+                "Metadata v1 host, port, null rack");
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 controller and topic count");
+        ok(metadataV1.i16() == 0
+                && "events".equals(metadataV1.legacyString(false, 249))
+                && metadataV1.u8() == 0,
+                "Metadata v1 topic and is_internal");
+        ok(metadataV1.i32() == 1 && metadataV1.i16() == 0
+                && metadataV1.i32() == 0 && metadataV1.i32() == 1,
+                "Metadata v1 partition and leader");
+        ok(metadataV1.i32() == 1 && metadataV1.i32() == 1
+                && metadataV1.i32() == 1 && metadataV1.i32() == 1,
+                "Metadata v1 replicas and ISR");
+        metadataV1.atEnd();
+
         KafkaWire.Cursor produceResponse = new KafkaWire.Cursor(
                 KafkaResponses.produceV3("events", 0, (short) 0, 10, -1));
         ok(produceResponse.i32() == 1
@@ -293,7 +323,7 @@ public final class KafkaWireTest {
         ok(ad.i32() == 31 && ad.i16() == 0 && ad.i32() == 5,
                 "Atto bridge advertises only 5 version-pinned API keys");
         int[] keys = {0, 1, 2, 3, 18};
-        int[] versions = {3, 4, 1, 0, 0};
+        int[] versions = {3, 4, 1, 1, 0};
         for (int i = 0; i < keys.length; i++) {
             int key = ad.i16(), min = ad.i16(), max = ad.i16();
             ok(key == keys[i] && min == versions[i] && max >= min,

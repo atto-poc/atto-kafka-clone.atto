@@ -13,8 +13,28 @@ if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); th
   echo "invalid port" >&2
   exit 64
 fi
+# Refuse a stale, unpinned or modified compiler source tree.
+expected="${ATTO_COMPILER_EXPECTED_HEAD:-}"
+if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "NOT_EXECUTED: ATTO_COMPILER_EXPECTED_HEAD must be exact 40-hex SHA" >&2
+  exit 64
+fi
+actual="$(git -C "$compiler" rev-parse --verify HEAD)"
+if [[ "$actual" != "$expected" ]] ||
+   [[ -n "$(git -C "$compiler" status --porcelain --untracked-files=no)" ]]; then
+  echo "NOT_EXECUTED: compiler tracked source dirty or head differs from pin" >&2
+  exit 65
+fi
+command -v mvn >/dev/null || { echo "NOT_EXECUTED: Maven required" >&2; exit 69; }
+test -f "$compiler/pom.xml" || { echo "NOT_EXECUTED: compiler pom missing" >&2; exit 69; }
+echo "COMPILER_EXACT_HEAD=$actual"
+echo "COMPILER_EXACT_TREE=$(git -C "$compiler" rev-parse 'HEAD^{tree}')"
+# Ensure target/classes and dependency classpath correspond to checked-out code.
+mvn -B -ntp -f "$compiler/pom.xml" '-P!native-thread-unix' \
+  -DskipTests clean compile dependency:build-classpath \
+  "-Dmdep.outputFile=$compiler/target/conformance-classpath.txt"
 if [[ ! -d "$compiler/target/classes" || ! -s "$compiler/target/conformance-classpath.txt" ]]; then
-  echo "NOT_EXECUTED: built Java compiler/classpath not found" >&2
+  echo "NOT_EXECUTED: fresh compiler build/classpath missing" >&2
   exit 69
 fi
 guest="$root/guest/kafka_partition_stdio.atto"
@@ -24,6 +44,8 @@ if [[ ! -f "$guest" || -L "$guest" ]]; then
 fi
 command -v javac >/dev/null || { echo "JDK 21+ required" >&2; exit 69; }
 command -v java >/dev/null || { echo "JDK 21+ required" >&2; exit 69; }
+echo "ATTO_KAFKA_SOURCE_HEAD=$(git -C "$root" rev-parse --verify HEAD)"
+echo "ATTO_KAFKA_SOURCE_TREE=$(git -C "$root" rev-parse 'HEAD^{tree}')"
 echo "ATTO_GUEST_SHA=$(git -C "$root" hash-object guest/kafka_partition_stdio.atto)"
 echo "COMPILER_SHA=$(git -C "$compiler" rev-parse HEAD)"
 dir="$(mktemp -d)"

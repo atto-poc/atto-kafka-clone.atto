@@ -187,6 +187,13 @@ public final class KafkaBridgeHostTest {
                 rejected(reject, 0, 3, 3, produce(KafkaWireTest.validBatch(), "tx-not-supported"));
             }
             ok(latest(server.port) == 1, "rejected transaction cannot change actor log");
+            byte[] allIsr = produce(KafkaWireTest.validBatch(), null);
+            allIsr[2] = (byte) 0xff;
+            allIsr[3] = (byte) 0xff;
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 0, 3, 4, allIsr);
+            }
+            ok(latest(server.port) == 1, "acks=all cannot bypass missing replication");
             try (Socket reject = connect(server.port)) {
                 rejected(reject, 1, 4, 5, fetch(99));
             }
