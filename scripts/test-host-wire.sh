@@ -12,9 +12,15 @@ javac --release 21 -d "$dir" \
   "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaProtocolProbe.java" \
   "$root/bridge/KafkaWireTest.java" \
+  "$root/bridge/KafkaPartitionReference.java" \
+  "$root/bridge/KafkaPartitionReferenceTest.java" \
+  "$root/bridge/KafkaJavaReferenceServer.java" \
+  "$root/bridge/KafkaJavaReferenceServerTest.java" \
   "$root/bridge/KafkaTcpProbeTest.java" \
   "$root/bridge/KafkaAttoTcpBridge.java" \
   "$root/bridge/KafkaBridgeHostTest.java"
 java -ea -Dkafka.golden.hex="$root/fixtures/kafka_magic2_one_record.hex" -cp "$dir" KafkaWireTest
 java -ea -cp "$dir" KafkaTcpProbeTest
+java -ea -cp "$dir" KafkaPartitionReferenceTest
+java -ea -cp "$dir" KafkaJavaReferenceServerTest
 java -ea -cp "$dir" KafkaBridgeHostTest
