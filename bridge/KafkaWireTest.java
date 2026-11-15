@@ -191,6 +191,12 @@ public final class KafkaWireTest {
         malformedCount[60] = 2;
         recalcCrc(malformedCount);
         bad(() -> KafkaWire.parseBatches(malformedCount), "CRC-valid record count mismatch");
+        byte[] inflatedLastOffset = batch.clone();
+        inflatedLastOffset[26] = 3; // header lastOffsetDelta=3, sole record offsetDelta=0
+        recalcCrc(inflatedLastOffset);
+        bad(() -> KafkaWire.parseBatches(inflatedLastOffset),
+                "CRC-valid phantom final record offset must be rejected");
+
         byte[] compressed = batch.clone();
         compressed[22] = 1; // gzip compression bit (without compression)
         recalcCrc(compressed);
