@@ -45,6 +45,11 @@ public final class KafkaRecords {
             }
             if (c.pos != recordEnd) throw new KafkaWire.Malformed("record length mismatch");
         }
+        // An authenticated batch header cannot invent a later logical offset:
+        // the last decoded record must agree with lastOffsetDelta, including
+        // empty batches. Sparse intermediate record offsets are still allowed.
+        if (last != (count == 0 ? -1 : lastOffsetDelta) || (count == 0 && lastOffsetDelta != 0))
+            throw new KafkaWire.Malformed("last record offset delta mismatch");
         if (c.remaining() != 0) throw new KafkaWire.Malformed("trailing record data");
     }
 
