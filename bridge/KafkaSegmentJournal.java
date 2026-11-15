@@ -94,6 +94,7 @@ public final class KafkaSegmentJournal implements AutoCloseable {
     }
 
     private static long checkedManifest(Path path) throws IOException {
+        if (Files.size(path) != META_LEN) throw invalid("manifest size invalid");
         byte[] raw = Files.readAllBytes(path);
         if (raw.length != META_LEN || !Arrays.equals(Arrays.copyOf(raw, 8), META_MAGIC)
                 || crc(Arrays.copyOf(raw, 16)) != ByteBuffer.wrap(raw, 16, 4).getInt()) {
@@ -210,8 +211,8 @@ public final class KafkaSegmentJournal implements AutoCloseable {
      */
     public synchronized long append(byte[] input) throws IOException {
         if (poisoned) throw invalid("journal is poisoned; reopen and replay");
-        if (input == null || records.size() >= MAX_RECORDS || input.length > MAX_RECORD_BYTES
-                || records.size() == Long.MAX_VALUE) throw invalid("batch or record quota");
+        if (input == null || records.size() >= MAX_RECORDS || input.length < 61
+                || input.length > MAX_RECORD_BYTES) throw invalid("batch or record quota");
         byte[] owned = input.clone();
         ByteBuffer.wrap(owned).order(ByteOrder.BIG_ENDIAN).putLong(0, records.size());
         validateBatch(owned, records.size());
