@@ -46,16 +46,14 @@ public final class KafkaSegmentJournalTest {
         Path dir = directory();
         try {
             byte[] input = batch();
-            long committed;
+            long committed = -1L;
             try (KafkaSegmentJournal journal = KafkaSegmentJournal.open(dir)) {
                 ok(journal.append(input) == 0L, "first durable model offset");
                 ok(journal.append(input) == 1L, "second durable model offset");
                 ok(journal.nextOffset() == 2, "next offset assigned by journal owner");
                 committed = journal.committedOffset();
-                ok(KafkaSegmentJournal.open(dir) == null, "unreachable");
-            } catch (IOException expectedLease) {
-                // The second open while the first still holds the lock MUST fail.
-                checks++;
+                reject(() -> { try (KafkaSegmentJournal ignored = KafkaSegmentJournal.open(dir)) { } },
+                        "second writer lease");
             }
             try (KafkaSegmentJournal journal = KafkaSegmentJournal.open(dir)) {
                 List<byte[]> batches = journal.snapshot();
