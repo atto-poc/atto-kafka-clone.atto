@@ -55,6 +55,12 @@ The script requires a **built** Java/GraalVM compiler and conformance classpath 
 
 Development endpoints must bind `127.0.0.1` only. No public listener until TLS, authentication, authorization, quotas and failure handling are implemented and tested.
 
+## Standalone Java comparator (NOT an Atto adapter)
+
+`bash scripts/test-host-wire.sh` now also compiles and runs `KafkaJavaReferenceServerTest`, exercising a real independent Java Kafka TCP endpoint for a deliberately narrow single-node/one-partition subset: ApiVersions v0-v3, Metadata v0, Produce v3, Fetch v4, and ListOffsets v1. It uses the bounded `KafkaPartitionReference` with atomic watermark/snapshot, batch CRC checks and copy-on-append/fetch. The CLI is `java -cp <compiled-classes> KafkaJavaReferenceServer 19092` and binds only to 127.0.0.1.
+
+This reference is **volatile and unauthenticated**: no WAL/fsync, groups, transactions, idempotence, replication, or Kafka compatibility certification. Unlike the host transport for the Atto guest, this clearly labeled comparator owns a Java-only partition and **never** calls Atto. It must not be mistaken for a completed Atto implementation.
+
 ## References
 
 - Apache Kafka protocol: https://kafka.apache.org/protocol.html
