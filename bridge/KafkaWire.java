@@ -172,7 +172,8 @@ public final class KafkaWire {
             short producerEpoch = header.getShort();
             int baseSequence = header.getInt();
             int recordCount = header.getInt();
-            if (base < 0 || delta < 0 || recordCount < 0 || recordCount > 100_000
+            if (base < 0 || delta < 0 || base > Long.MAX_VALUE - (long) delta
+                    || recordCount < 0 || recordCount > 100_000
                     || (recordCount > 0 && delta < recordCount - 1)
                     || (attributes & 0x7) > 4) {
                 throw new Malformed("invalid batch metadata");
