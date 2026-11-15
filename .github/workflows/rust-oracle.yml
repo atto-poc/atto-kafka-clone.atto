@@ -1,0 +1,26 @@
+name: Independent Rust Kafka record oracle
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust-record-oracle:
+    name: Rust std-only CRC32C + magic-2 tests (HOST_ONLY)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact-source and toolchain witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_SHA=$(git rev-parse HEAD)"
+          echo "GOLDEN_FIXTURE_SHA=$(git hash-object fixtures/kafka_magic2_one_record.hex)"
+          rustc --version
+          cargo --version
+          echo "ATTO_GUEST=NOT_EXECUTED"
+      - name: Run independent dependency-free Rust oracle
+        run: cargo test --offline --manifest-path rust/Cargo.toml -- --nocapture

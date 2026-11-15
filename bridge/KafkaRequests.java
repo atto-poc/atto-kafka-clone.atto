@@ -10,7 +10,7 @@ import java.util.Set;
 public final class KafkaRequests {
     private KafkaRequests() { }
 
-    public record Produce(short acks, int timeoutMs, List<ProducedPartition> partitions) { }
+    public record Produce(String transactionalId, short acks, int timeoutMs, List<ProducedPartition> partitions) { }
     public record ProducedPartition(String topic, int partition, byte[] recordBatches) { }
     public record Fetch(int replicaId, int maxWaitMs, int minBytes, int maxBytes,
                         int isolationLevel, List<FetchedPartition> partitions) { }
@@ -83,7 +83,7 @@ public final class KafkaRequests {
             }
         }
         c.atEnd();
-        return new Produce(acks, timeout, List.copyOf(parts));
+        return new Produce(transaction, acks, timeout, List.copyOf(parts));
     }
 
     public static Fetch fetchV4(byte[] body) throws KafkaWire.Malformed {
