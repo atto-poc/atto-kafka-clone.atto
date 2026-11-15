@@ -24,6 +24,20 @@ define actor KafkaPartitionSmoke as
       self.expecting_record = true;
       return;
     fi
+    if mail.value == "TAIL"; do
+      // Actor-owned read: return the last appended record, never a host echo.
+      if self.next_offset == 0; do
+        self.send("MISSING");
+      else
+        val Option<string> record = self.records.get_optional(self.next_offset - 1);
+        if record.is_none(); do
+          self.send("MISSING");
+        else
+          self.send(record.unwrap());
+        fi
+      fi
+      return;
+    fi
     if mail.value == "FETCH0"; do
       val Option<string> record = self.records.get_optional(0);
       if record.is_none(); do
@@ -54,17 +68,25 @@ end
 pub async routine main(): void {
   val worker = spawn KafkaPartitionSmoke();
   await worker.get_ready();
+  worker.send("TAIL");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH0");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("APPEND");
   worker.send("record-a");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("TAIL");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("APPEND");
   worker.send("record-b");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("TAIL");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH0");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH1");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("UNKNOWN");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("STOP");
   await worker.get_done();
