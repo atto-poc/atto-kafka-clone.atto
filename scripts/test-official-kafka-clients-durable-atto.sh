@@ -21,7 +21,7 @@ if ((10#$port < 1 || 10#$port > 65535 || 10#$first < 1 || 10#$first > 10000 ||
     10#$second < 1 || 10#$second > 10000 || 10#$first + 10#$second > 100000)); then
   echo "invalid port or record count" >&2; exit 64
 fi
-for tool in git cargo rustc mvn javac java cmp grep; do
+for tool in git cargo rustc mvn javac java cmp grep timeout; do
   command -v "$tool" >/dev/null || { echo "NOT_EXECUTED: missing $tool" >&2; exit 69; }
 done
 if [[ ! "$ATTO_COMPILER_EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]] ||
@@ -115,6 +115,23 @@ if ! cmp -s "$tmp/stale.out" "$root/guest/kafka_partition_durable_stale_commit.e
   exit 1
 fi
 echo "ATTO_KAFKA_STALE_COMMIT_REAL_GUEST=EXECUTED_PASS"
+# M6: actual compiled Atto actor must reject a pending COMMIT with the
+# CORRECT generation/token after a trusted actor revocation. Also verify
+# a following APPEND (two-line protocol) cannot mutate actor state.
+if ! timeout --signal=TERM --kill-after=5s 60s \
+      java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
+      < "$root/guest/kafka_partition_durable_revoked_commit.input" \
+      > "$tmp/revoked.out" 2> "$tmp/revoked.err"; then
+  echo "ATTO_KAFKA_M6_ACTOR_REVOCATION=FAIL" >&2
+  tail -n 80 "$tmp/revoked.err" >&2 || true
+  exit 1
+fi
+if ! cmp -s "$tmp/revoked.out" "$root/guest/kafka_partition_durable_revoked_commit.expected"; then
+  echo "ATTO_KAFKA_M6_ACTOR_REVOCATION=CONFORMANCE_FAIL" >&2
+  diff -u "$root/guest/kafka_partition_durable_revoked_commit.expected" "$tmp/revoked.out" >&2 || true
+  exit 1
+fi
+echo "ATTO_KAFKA_M6_ACTOR_REVOCATION_REAL_GUEST=EXECUTED_PASS"
 start_broker() {
   java -cp "$tmp/classes:$compiler_cp" KafkaRuntimeSupervisorMain "$port" \
     --durable "$tmp/data/partition" "$disk" -- \
