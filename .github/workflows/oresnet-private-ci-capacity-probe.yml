@@ -1,0 +1,19 @@
+name: Oresnet private CI capacity probe
+on:
+  push:
+    branches:
+      - probe/oresnet-capacity-20261119
+  workflow_dispatch:
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify assigned runner and executed test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RUNNER_NAME"
+          echo "ORESNET_CARRIER_CAPACITY_EXECUTED=YES runner=$RUNNER_NAME"
+          command -v python3 >/dev/null
+          python3 -c 'assert 6*7 == 42'
