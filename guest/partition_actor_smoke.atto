@@ -15,34 +15,34 @@ define actor KafkaPartitionSmoke as
   }
 
   receive(ActorMail<string> mail): void {
-    if self.expecting_record; do
+    do if self.expecting_record then
       self.records.add(mail.value);
       self.next_offset = self.next_offset + 1;
       self.expecting_record = false;
       self.send("APPENDED");
       return;
     fi
-    if mail.value == "APPEND"; do
+    do if mail.value == "APPEND" then
       self.expecting_record = true;
       return;
     fi
-    if mail.value == "FETCH0"; do
-      if self.next_offset == 0; do
+    do if mail.value == "FETCH0" then
+      do if self.next_offset == 0 then
         self.send("MISSING");
       else
         self.send(self.records.get(0));
       fi
       return;
     fi
-    if mail.value == "FETCH1"; do
-      if self.next_offset <= 1; do
+    do if mail.value == "FETCH1" then
+      do if self.next_offset <= 1 then
         self.send("MISSING");
       else
         self.send(self.records.get(1));
       fi
       return;
     fi
-    if mail.value == "STOP"; do
+    do if mail.value == "STOP" then
       self.end();
       return;
     fi

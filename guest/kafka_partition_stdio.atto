@@ -18,7 +18,7 @@ define actor KafkaPartitionActor as
   }
 
   receive(ActorMail<string> mail): void {
-    if self.expecting_batch; do
+    do if self.expecting_batch then
       self.batches.add(mail.value);
       // Print offset BEFORE sending APPENDED so the transport receives
       // the numeric actor-assigned offset followed by the driver ACK.
@@ -28,17 +28,17 @@ define actor KafkaPartitionActor as
       self.send("APPENDED");
       return;
     fi
-    if mail.value == "APPEND"; do
+    do if mail.value == "APPEND" then
       self.expecting_batch = true;
       return;
     fi
-    if mail.value == "RESET"; do
+    do if mail.value == "RESET" then
       self.read_index = 0;
       self.send("OK");
       return;
     fi
-    if mail.value == "NEXT"; do
-      if self.read_index >= self.next_offset; do
+    do if mail.value == "NEXT" then
+      do if self.read_index >= self.next_offset then
         self.send("END");
         return;
       fi
@@ -49,7 +49,7 @@ define actor KafkaPartitionActor as
       self.send(item);
       return;
     fi
-    if mail.value == "STOP"; do
+    do if mail.value == "STOP" then
       self.end();
       return;
     fi
@@ -64,22 +64,22 @@ pub async routine main(): void {
   stdio.println("READY");
   loop {
     val Option<string> request = stdio.stdin.read_line();
-    if request.is_none(); do
+    do if request.is_none() then
       worker.send("STOP");
       await worker.get_done();
       return;
     fi
     val string op = request.unwrap();
-    if op == "APPEND"; do
+    do if op == "APPEND" then
       val Option<string> batch = stdio.stdin.read_line();
-      if batch.is_none(); do
+      do if batch.is_none() then
         worker.send("STOP");
         await worker.get_done();
         return;
       fi
       worker.send("APPEND");
       worker.send(batch.unwrap());
-    elseif op == "RESET" || op == "NEXT"; do
+    elseif op == "RESET" || op == "NEXT" then
       worker.send(op);
     else
       worker.send("STOP");

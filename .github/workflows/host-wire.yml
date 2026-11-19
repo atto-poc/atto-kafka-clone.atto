@@ -42,6 +42,9 @@ jobs:
           echo "BRIDGE_SHA=$(git hash-object bridge/KafkaWire.java)"
           echo "ATTO_FIXTURE_SHA=$(git hash-object guest/partition_actor_smoke.atto)"
           echo "ATTO_GUEST=NOT_EXECUTED"
+      - name: Validate guest imperative conditional syntax (source-shape only)
+        shell: bash
+        run: bash scripts/test-atto-conditional-syntax.sh
       - name: Compile and run host-only protocol tests
         shell: bash
         run: bash scripts/test-host-wire.sh
