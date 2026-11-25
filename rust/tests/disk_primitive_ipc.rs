@@ -103,6 +103,42 @@ fn complete_checksum_corruption_refuses_startup() {
     assert_eq!(fs::read(entry).unwrap(), bytes);
 }
 #[test]
+fn fsync_acknowledged_truncated_tail_refuses_ready_and_preserves_corruption() {
+    let scratch = Scratch::new();
+    let mut owner = Server::start(&scratch.log());
+    assert_eq!(owner.line(), "RECOVERED 0 0");
+    assert_eq!(owner.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+    assert_eq!(owner.command(&format!("APPEND 1 0 {}", hex(1))), "SYNCED 1");
+    owner.child.kill().unwrap(); owner.child.wait().unwrap();
+    drop(owner);
+    let path = scratch.log().join("00000000000000000000.log");
+    let bytes = fs::read(&path).unwrap();
+    let damaged = &bytes[..bytes.len() - 11];
+    fs::write(&path, damaged).unwrap();
+    let mut attempted_restart = Server::start(&scratch.log());
+    assert_eq!(attempted_restart.line(), "", "must not announce RECOVERED on ack data loss");
+    assert!(!attempted_restart.child.wait().unwrap().success());
+    assert_eq!(fs::read(&path).unwrap(), damaged, "must preserve damaged segment for review");
+}
+#[test]
+fn failed_ack_ledger_sync_must_not_emit_synced_or_allow_more_appends() {
+    let scratch = Scratch::new();
+    let mut owner = Server::start(&scratch.log());
+    assert_eq!(owner.line(), "RECOVERED 0 0");
+    // Simulates a corrupted or replaced checkpoint, independently of disk
+    // permissions (which may be bypassed by privileged CI runners).
+    let ledger = scratch.log().join(".acked");
+    fs::remove_file(&ledger).unwrap();
+    fs::create_dir(&ledger).unwrap();
+    assert_eq!(owner.command(&format!("APPEND 0 0 {}", hex(0))), "",
+        "a failed acknowledgment barrier must never produce SYNCED");
+    assert!(!owner.child.wait().unwrap().success());
+    drop(owner);
+    let mut restarted = Server::start(&scratch.log());
+    assert_eq!(restarted.line(), "", "corrupt ledger must block READY");
+    assert!(!restarted.child.wait().unwrap().success());
+}
+#[test]
 fn a_partially_written_tail_is_truncated_to_last_valid_ack() {
     let scratch = Scratch::new();
     let mut owner = Server::start(&scratch.log());

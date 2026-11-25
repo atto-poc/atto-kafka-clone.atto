@@ -76,7 +76,7 @@ fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
     log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
-    log.append(1, 1, &batch(1), Ack::Fsync).unwrap();
+    log.append(1, 1, &batch(1), Ack::Write).unwrap();
     drop(log);
     let file = segments(&root, ".log").pop().unwrap();
     let data = fs::read(&file).unwrap();
@@ -193,6 +193,81 @@ fn ten_thousand_host_only_disk_records_with_bounded_paging() {
     for offset in [0u64, 1023, 4095, 8191, 9999] {
         assert_eq!(recovered.read_from(offset, 1, 256).unwrap(), vec![batch(offset)]);
     }
+}
+#[test]
+fn previously_fsynced_record_truncation_fails_closed_without_repairing_away_evidence() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    log.append(1, 1, &batch(1), Ack::Fsync).unwrap();
+    drop(log);
+    let segment = segments(&root, ".log").pop().unwrap();
+    let old = fs::read(&segment).unwrap();
+    // This looks identical to a normal interrupted tail without a durable
+    // ACK ledger. The independently synced checkpoint must prevent deletion.
+    let truncated = &old[..old.len() - 17];
+    fs::write(&segment, truncated).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "acknowledged tail must not disappear");
+    assert_eq!(fs::read(segment).unwrap(), truncated);
+}
+#[test]
+fn incomplete_unacknowledged_tail_can_still_be_repaired_safely() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    log.append(1, 1, &batch(1), Ack::Write).unwrap();
+    drop(log);
+    let segment = segments(&root, ".log").pop().unwrap();
+    let old = fs::read(&segment).unwrap();
+    fs::write(&segment, &old[..old.len() - 13]).unwrap();
+    let recovered = Log::open(&root, cfg()).unwrap();
+    assert_eq!(recovered.next_offset(), 1);
+    assert_eq!(recovered.read_from(0, 2, 512).unwrap(), vec![batch(0)]);
+}
+#[test]
+fn corrupt_or_missing_acknowledgment_checkpoint_is_fatal() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    drop(log);
+    let path = root.join(".acked");
+    let mut checkpoint = fs::read(&path).unwrap();
+    assert_eq!(checkpoint.len(), 24);
+    checkpoint[7] ^= 0x40;
+    fs::write(&path, &checkpoint).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "corrupt ack ledger cannot be trusted");
+    assert_eq!(fs::read(&path).unwrap(), checkpoint);
+    fs::remove_file(path).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "missing durable ledger needs explicit migration");
+}
+#[test]
+fn partial_acknowledgment_checkpoint_repair_preserves_previous_fsync() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    drop(log);
+    let path = root.join(".acked");
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(b"AKC1\x00").unwrap();
+    let recovered = Log::open(&root, cfg()).unwrap();
+    assert_eq!(recovered.next_offset(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 24);
+    assert_eq!(recovered.read_from(0, 1, 512).unwrap(), vec![batch(0)]);
+}
+#[test]
+fn stale_or_duplicate_acknowledgment_checkpoint_is_fatal() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut log = Log::open(&root, cfg()).unwrap();
+    log.append(0, 1, &batch(0), Ack::Fsync).unwrap();
+    drop(log);
+    let path = root.join(".acked");
+    let old = fs::read(&path).unwrap();
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(&old).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "ledger offsets cannot regress or repeat");
 }
 #[cfg(unix)]
 #[test]

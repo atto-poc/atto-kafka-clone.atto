@@ -42,6 +42,22 @@ echo "RUST_TOOLCHAIN=$(rustc --version)"
 tmp="$(mktemp -d)"
 pid=""
 cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    echo "ATTO_KAFKA_DURABLE_FAILURE_EXIT=$status" >&2
+    if [[ -s "$tmp/server.err" ]]; then
+      echo "----- last broker stderr (bounded) -----" >&2
+      tail -n 120 "$tmp/server.err" >&2 || true
+    fi
+    if [[ -s "$tmp/server.out" ]]; then
+      echo "----- last broker stdout (bounded) -----" >&2
+      tail -n 40 "$tmp/server.out" >&2 || true
+    fi
+    if [[ -s "$tmp/actor.err" ]]; then
+      echo "----- compiler preflight stderr (bounded) -----" >&2
+      tail -n 40 "$tmp/actor.err" >&2 || true
+    fi
+  fi
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   rm -rf "$tmp"
 }

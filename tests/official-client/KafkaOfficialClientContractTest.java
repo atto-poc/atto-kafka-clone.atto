@@ -123,7 +123,14 @@ public final class KafkaOfficialClientContractTest {
                 ProducerRecord<byte[], byte[]> record = new ProducerRecord<>(
                         "events", 0, null, key(i), payload(i));
                 record.headers().add("binary", headerValue(i));
-                RecordMetadata metadata = producer.send(record).get(12, TimeUnit.SECONDS);
+                RecordMetadata metadata;
+                try {
+                    metadata = producer.send(record).get(12, TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    throw new IllegalStateException(
+                            "Kafka produce failed at expected offset " + i +
+                            " of " + count + " starting " + startOffset, failure);
+                }
                 require(metadata.partition() == 0, "partition index mismatch");
                 require(metadata.offset() == i, "non-contiguous actor offset " + i);
                 sent++;
