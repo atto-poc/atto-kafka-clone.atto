@@ -97,6 +97,19 @@ if ! cmp -s "$tmp/actor.out" "$root/guest/kafka_partition_durable_stdio.expected
   exit 1
 fi
 echo "ATTO_KAFKA_DURABLE_REAL_GUEST_PREFLIGHT=EXECUTED_PASS"
+if ! java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
+      < "$root/guest/kafka_partition_durable_stale_commit.input" \
+      > "$tmp/stale.out" 2> "$tmp/stale.err"; then
+  echo "ATTO_KAFKA_STALE_COMMIT_REAL_GUEST=FAIL" >&2
+  tail -n 80 "$tmp/stale.err" >&2 || true
+  exit 1
+fi
+if ! cmp -s "$tmp/stale.out" "$root/guest/kafka_partition_durable_stale_commit.expected"; then
+  echo "ATTO_KAFKA_STALE_COMMIT_CONFORMANCE=FAIL" >&2
+  diff -u "$root/guest/kafka_partition_durable_stale_commit.expected" "$tmp/stale.out" >&2 || true
+  exit 1
+fi
+echo "ATTO_KAFKA_STALE_COMMIT_REAL_GUEST=EXECUTED_PASS"
 start_broker() {
   java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
     --durable "$tmp/data/partition" "$disk" -- \

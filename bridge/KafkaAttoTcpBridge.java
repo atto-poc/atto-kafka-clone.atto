@@ -58,8 +58,12 @@ public final class KafkaAttoTcpBridge {
         private final BufferedReader in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final String activationToken;
         private long next;
         Disk(String binary, String directory) throws IOException {
+            byte[] tokenBytes = new byte[16];
+            new java.security.SecureRandom().nextBytes(tokenBytes);
+            activationToken = HEX.formatHex(tokenBytes);
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             process = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -73,6 +77,9 @@ public final class KafkaAttoTcpBridge {
                 next = Long.parseLong(parts[1]);
                 if (next > 100_000 || Long.parseLong(parts[2]) != 0)
                     throw new IOException("recovered offset or epoch unsupported");
+                write("FENCE " + activationToken);
+                if (!("FENCED " + activationToken).equals(line()))
+                    throw new IOException("Rust failed to bind this activation");
                 if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
             } catch (Exception error) {
                 close(); throw new IOException("durable storage bootstrap rejected", error);
@@ -95,6 +102,7 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
         synchronized long next() { return next; }
+        String token() { return activationToken; }
         synchronized void append(long offset, byte[] input) throws IOException {
             if (closed.get() || !process.isAlive() || next != offset)
                 throw new IOException("stale actor-issued append offset");
@@ -102,8 +110,8 @@ public final class KafkaAttoTcpBridge {
             // Kafka magic-2 CRC excludes baseOffset; the actor supplied it.
             ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putLong(0, offset);
             try {
-                write("APPEND " + offset + " 0 " + HEX.formatHex(batch));
-                if (!("SYNCED " + offset).equals(line()))
+                write("APPEND " + activationToken + " " + offset + " 0 " + HEX.formatHex(batch));
+                if (!("SYNCED " + activationToken + " " + offset).equals(line()))
                     throw new IOException("missing exact Rust fsync receipt");
                 next++;
             } catch (IOException error) { close(); throw error; }
@@ -112,15 +120,16 @@ public final class KafkaAttoTcpBridge {
             if (closed.get() || !process.isAlive() || offset < 0 || offset > next)
                 throw new IOException("invalid durable disk read");
             try {
-                write("READ " + offset);
+                write("READ " + activationToken + " " + offset);
                 String response = line();
                 if ("END".equals(response)) {
                     if (offset != next) throw new IOException("missing committed record");
                     return null;
                 }
-                if (!response.startsWith("BATCH ")) throw new IOException("invalid disk batch");
+                String prefix = "BATCH " + activationToken + " ";
+                if (!response.startsWith(prefix)) throw new IOException("stale or invalid disk batch");
                 byte[] batch;
-                try { batch = HEX.parseHex(response.substring(6)); }
+                try { batch = HEX.parseHex(response.substring(prefix.length())); }
                 catch (IllegalArgumentException e) { throw new IOException("bad disk hex", e); }
                 List<KafkaWire.Batch> check = KafkaWire.parseBatches(batch);
                 if (check.size() != 1 || check.get(0).baseOffset() != offset
@@ -188,6 +197,9 @@ public final class KafkaAttoTcpBridge {
                             remaining -= unit;
                         }
                     }
+                    write("BIND");
+                    write(disk.token());
+                    if (!"BOUND".equals(line())) throw new IOException("Atto actor activation binding rejected");
                     write("SEAL");
                     if (!"SEALED".equals(line())) throw new IOException("actor seal rejected");
                     String value = line();
@@ -229,10 +241,12 @@ public final class KafkaAttoTcpBridge {
             try {
                 return future.get(timeout, TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
+                future.cancel(true);
                 Thread.currentThread().interrupt();
                 close();
                 throw new IOException("Atto guest interrupted", interrupted);
             } catch (ExecutionException | TimeoutException failed) {
+                future.cancel(true);
                 close();
                 throw new IOException("Atto IPC failed/expired (fail closed)", failed);
             }
@@ -261,8 +275,12 @@ public final class KafkaAttoTcpBridge {
                 } else {
                     if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
                     disk.append(offset, batch); // fsync must succeed before COMMIT is sent
+                    if (closed.get() || Thread.currentThread().isInterrupted())
+                        throw new IOException("activation cancelled before actor COMMIT");
                     write("COMMIT");
-                    if (!"APPENDED".equals(line()))
+                    write(disk.token());
+                    if (!"APPENDED".equals(line()) || closed.get())
+
                         throw new IOException("Atto actor did not commit after durable fsync");
                 }
                 expectedNextOffset++; // continuity witness, not an allocator

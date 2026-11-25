@@ -32,7 +32,9 @@ javac --release 21 -cp "$tmp/classes:$(cat "$tmp/deps.txt")" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientContractTest.java"
 start() {
   local mode="$1"
-  java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
+  local -a inject=()
+  if [[ -n "${2:-}" ]]; then inject=(env "ATTO_KAFKA_TEST_FAULT=$2"); fi
+  "${inject[@]}" java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
     --durable "$tmp/data/partition" "$disk" -- \
     java -cp "$tmp/classes" KafkaDurableGuestDouble "$mode" \
     > "$tmp/bridge.out" 2> "$tmp/bridge.err" &
@@ -80,3 +82,26 @@ start normal
 java -cp "$cp" KafkaOfficialClientContractTest --produce-from 160 --port "$port" 1
 java -cp "$cp" KafkaOfficialClientContractTest --consume-from 160 --port "$port" 1
 echo "HOST_ONLY_PREMATURE_ACK_REJECTED=PASS no_persisted_phantom_offset ATTO_GUEST=NOT_EXECUTED"
+# The debug-only Rust helper aborts after the index fsync, but before the
+# separate .acked checkpoint. A Kafka success must NOT reach the caller.
+# A complete but unacknowledged disk record can still be found after restart:
+# the client error is ambiguous, not proof that the write was rolled back.
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null || true
+pid=""
+sleep 0.5
+start normal before_ack_checkpoint
+if java -cp "$cp" KafkaOfficialClientContractTest --produce-from 161 --port "$port" 1 \
+     > "$tmp/fault.out" 2> "$tmp/fault.err"; then
+  echo "HOST_ONLY_INJECTED_FSYNC_FAILURE_RETURNED_SUCCESS" >&2
+  exit 1
+fi
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null || true
+pid=""
+sleep 0.5
+start normal
+java -cp "$cp" KafkaOfficialClientContractTest --consume-from 161 --port "$port" 1
+java -cp "$cp" KafkaOfficialClientContractTest --produce-from 162 --port "$port" 1
+java -cp "$cp" KafkaOfficialClientContractTest --consume-from 162 --port "$port" 1
+echo "HOST_ONLY_FSYNC_FAULT_NO_FALSE_ACK=PASS ambiguous_write_recovered_at_offset=161 ATTO_GUEST=NOT_EXECUTED"

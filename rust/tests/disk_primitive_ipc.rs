@@ -9,6 +9,7 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_kafka_disk_primitive");
 const GOLDEN: &str = include_str!("../../fixtures/kafka_magic2_one_record.hex");
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
+static ACTIVATIONS: AtomicUsize = AtomicUsize::new(1);
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
@@ -29,25 +30,58 @@ fn hex(offset: u64) -> String {
     for v in b { encoded.push_str(&format!("{v:02x}")); }
     encoded
 }
-struct Server { child: Child, input: BufWriter<ChildStdin>, output: BufReader<ChildStdout> }
+struct Server {
+    child: Child, input: BufWriter<ChildStdin>,
+    output: BufReader<ChildStdout>, token: String,
+}
 impl Server {
-    fn start(root: &Path) -> Self {
-        let mut child = Command::new(BIN).arg("--data-dir").arg(root)
+    fn start(root: &Path) -> Self { Self::start_with_fault(root, None) }
+    fn start_with_fault(root: &Path, fault: Option<&str>) -> Self {
+        let mut command = Command::new(BIN);
+        command.arg("--data-dir").arg(root);
+        if let Some(point) = fault { command.env("ATTO_KAFKA_TEST_FAULT", point); }
+        let mut child = command
             .stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().unwrap();
         let input = BufWriter::new(child.stdin.take().unwrap());
         let output = BufReader::new(child.stdout.take().unwrap());
-        Self { child, input, output }
+        let token = format!("{:032x}", ACTIVATIONS.fetch_add(1, Ordering::Relaxed));
+        Self { child, input, output, token }
     }
     fn line(&mut self) -> String {
         let mut s = String::new();
         self.output.read_line(&mut s).unwrap();
-        s.trim_end().to_owned()
+        let greeting = s.trim_end().to_owned();
+        if greeting.starts_with("RECOVERED ") {
+            writeln!(self.input, "FENCE {}", self.token).unwrap();
+            self.input.flush().unwrap();
+            let mut reply = String::new();
+            self.output.read_line(&mut reply).unwrap();
+            assert_eq!(reply.trim_end(), format!("FENCED {}", self.token));
+        }
+        greeting
     }
-    fn command(&mut self, text: &str) -> String {
+    fn raw_command(&mut self, text: &str) -> String {
         writeln!(self.input, "{text}").unwrap();
         self.input.flush().unwrap();
         self.line()
+    }
+    fn command(&mut self, text: &str) -> String {
+        let transformed = if let Some(rest) = text.strip_prefix("APPEND ") {
+            format!("APPEND {} {}", self.token, rest)
+        } else if let Some(rest) = text.strip_prefix("READ ") {
+            format!("READ {} {}", self.token, rest)
+        } else if text == "WATERMARK" {
+            format!("WATERMARK {}", self.token)
+        } else { text.to_owned() };
+        let reply = self.raw_command(&transformed);
+        if let Some(offset) = reply.strip_prefix(&format!("SYNCED {} ", self.token)) {
+            format!("SYNCED {offset}")
+        } else if let Some(data) = reply.strip_prefix(&format!("BATCH {} ", self.token)) {
+            format!("BATCH {data}")
+        } else if let Some(next) = reply.strip_prefix(&format!("NEXT {} ", self.token)) {
+            format!("NEXT {next}")
+        } else { reply }
     }
 }
 impl Drop for Server {
@@ -166,6 +200,69 @@ fn symlinked_writer_lock_is_denied_without_touching_target() {
     assert_eq!(server.line(), "");
     assert!(!server.child.wait().unwrap().success());
     assert_eq!(fs::read(target).unwrap(), b"KEEP");
+}
+#[test]
+fn stale_activation_token_cannot_append_or_return_fsync_receipt() {
+    let scratch = Scratch::new();
+    let mut old = Server::start(&scratch.log());
+    assert_eq!(old.line(), "RECOVERED 0 0");
+    let prior_token = old.token.clone();
+    assert_eq!(old.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+    old.child.kill().unwrap();
+    old.child.wait().unwrap();
+    drop(old);
+
+    let mut current = Server::start(&scratch.log());
+    assert_eq!(current.line(), "RECOVERED 1 0");
+    assert_ne!(prior_token, current.token);
+    assert_eq!(current.raw_command(&format!("APPEND {} 1 0 {}", prior_token, hex(1))), "");
+    assert!(!current.child.wait().unwrap().success());
+    drop(current);
+    let mut recovered = Server::start(&scratch.log());
+    assert_eq!(recovered.line(), "RECOVERED 1 0");
+    assert_eq!(recovered.command(&format!("APPEND 1 0 {}", hex(1))), "SYNCED 1");
+}
+#[test]
+fn stale_session_read_and_watermark_are_fail_closed() {
+    let scratch = Scratch::new();
+    let mut child = Server::start(&scratch.log());
+    assert_eq!(child.line(), "RECOVERED 0 0");
+    assert_eq!(child.raw_command("WATERMARK ffffffffffffffffffffffffffffffff"), "");
+    assert!(!child.child.wait().unwrap().success());
+}
+#[test]
+fn injected_barrier_failures_never_emit_synced_and_recover_contiguous_log() {
+    // Debug-only test hooks in the Rust binary exercise precise failure
+    // windows; they do not simulate actual SSD/controller power loss.
+    for fault in ["after_segment_sync", "before_ack_checkpoint", "after_ack_checkpoint"] {
+        let scratch = Scratch::new();
+        let mut failing = Server::start_with_fault(&scratch.log(), Some(fault));
+        assert_eq!(failing.line(), "RECOVERED 0 0");
+        assert_eq!(failing.command(&format!("APPEND 0 0 {}", hex(0))), "",
+            "never report SYNCED after injected barrier failure");
+        assert!(!failing.child.wait().unwrap().success());
+        drop(failing);
+        let checkpoint_size = fs::metadata(scratch.log().join(".acked")).unwrap().len();
+        assert_eq!(checkpoint_size, if fault == "after_ack_checkpoint" { 24 } else { 0 },
+            "checkpoint must reflect the injected barrier");
+        let mut resumed = Server::start(&scratch.log());
+        assert_eq!(resumed.line(), "RECOVERED 1 0");
+        assert_eq!(resumed.command("READ 0"), format!("BATCH {}", hex(0)));
+        assert_eq!(resumed.command(&format!("APPEND 1 0 {}", hex(1))), "SYNCED 1");
+    }
+}
+#[test]
+fn duplicate_activation_bind_fails_before_any_append() {
+    let scratch = Scratch::new();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "RECOVERED 0 0");
+    let repeated = server.token.clone();
+    assert_eq!(server.raw_command(&format!("FENCE {repeated}")), "");
+    assert!(!server.child.wait().unwrap().success());
+    drop(server);
+    let mut fresh = Server::start(&scratch.log());
+    assert_eq!(fresh.line(), "RECOVERED 0 0");
+    assert_eq!(fresh.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
 }
 #[test]
 fn malformed_request_never_yields_synced_receipt() {
