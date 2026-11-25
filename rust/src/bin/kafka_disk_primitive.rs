@@ -9,6 +9,7 @@
 //! An OS writer lease is held until process death. Caller MUST be sole trusted
 //! supervisor, and the data directory MUST be private, not attacker writable.
 use atto_kafka_wire_oracle::durable::{Ack, Config, Log};
+use atto_kafka_wire_oracle::supervisor_epoch::EpochLedger;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ fn encode(bytes: &[u8]) -> String {
     }
     s
 }
-fn setup(args: &[String]) -> io::Result<(Log, File)> {
+fn setup(args: &[String]) -> io::Result<(Log, File, EpochLedger)> {
     if args.len() != 3 || args[1] != "--data-dir" {
         return Err(invalid("usage: kafka_disk_primitive --data-dir PRIVATE_ROOT"));
     }
@@ -65,11 +66,19 @@ fn setup(args: &[String]) -> io::Result<(Log, File)> {
     let lock = OpenOptions::new().read(true).write(true).create(true).open(lock_path)?;
     if !lock.metadata()?.is_file() { return Err(invalid("unsafe writer lock")); }
     lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "partition writer already active"))?;
+    // Inspect BEFORE Log::open creates fresh .acked metadata. A directory
+    // that already has partition files cannot silently reset its supervisor
+    // epoch if .supervisor_epoch was removed after a zero-write activation.
+    let was_initialized = if root.exists() {
+        fs::read_dir(&root)?.next().transpose()?.is_some()
+    } else { false };
     let cfg = Config { max_batch_bytes: 65536, max_segment_bytes: 1048576,
         max_total_bytes: MAX_TOTAL, max_segments: 128 };
-    let log = Log::open(root, cfg)?;
+    let log = Log::open(&root, cfg)?;
     if log.next_offset() > 100_000 { return Err(invalid("recovery actor offset limit")); }
-    Ok((log, lock))
+    let supervisor = EpochLedger::open(&root, log.epoch(),
+        was_initialized || log.next_offset() > 0)?;
+    Ok((log, lock, supervisor))
 }
 fn bounded_command<R: BufRead>(input: &mut R, result: &mut String) -> io::Result<usize> {
     result.clear();
@@ -94,14 +103,14 @@ fn bounded_command<R: BufRead>(input: &mut R, result: &mut String) -> io::Result
 }
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let (mut log, _lease) = setup(&args)?;
+    let (mut log, _lease, mut supervisor) = setup(&args)?;
     let mut output = BufWriter::new(io::stdout().lock());
     writeln!(output, "RECOVERED {} {}", log.next_offset(), log.epoch())?;
     output.flush()?;
     let input = io::stdin();
     let mut input = BufReader::new(input.lock());
     let mut buffer = String::new();
-    let mut session: Option<String> = None;
+    let mut session: Option<(String, u64)> = None;
     loop {
         let bytes = bounded_command(&mut input, &mut buffer)?;
         if bytes == 0 { return Ok(()); } // EOF = supervisor death or shutdown
@@ -113,22 +122,28 @@ fn run() -> io::Result<()> {
                     c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
                     return Err(invalid("invalid activation token"));
                 }
-                session = Some((*token).to_owned());
-                writeln!(output, "FENCED {token}")?;
+                // Persist generation BEFORE the actor can become READY, even
+                // when this activation appends no records.
+                let generation = supervisor.advance()?;
+                session = Some(((*token).to_owned(), generation));
+                writeln!(output, "FENCED {token} {generation}")?;
             }
             ["QUIT", token] => {
-                if session.as_deref() != Some(*token) {
+                if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation QUIT"));
                 }
                 writeln!(output, "BYE")?; output.flush()?;
                 return Ok(());
             }
             ["APPEND", token, offset, epoch, hex] => {
-                if session.as_deref() != Some(*token) {
+                if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation APPEND"));
                 }
                 let offset = offset.parse::<u64>().map_err(|_| invalid("actor offset"))?;
                 let epoch = epoch.parse::<u64>().map_err(|_| invalid("actor epoch"))?;
+                if session.as_ref().map(|(_, active)| *active) != Some(epoch) {
+                    return Err(invalid("stale supervisor generation APPEND"));
+                }
                 if offset >= 100_000 { return Err(invalid("actor offset quota")); }
                 let record = decode(hex)?;
                 #[cfg(debug_assertions)]
@@ -139,10 +154,10 @@ fn run() -> io::Result<()> {
                 #[cfg(not(debug_assertions))]
                 let r = log.append(offset, epoch, &record, Ack::Fsync)?;
                 if !r.fsynced || r.offset != offset { return Err(invalid("fsync receipt failure")); }
-                writeln!(output, "SYNCED {token} {offset}")?;
+                writeln!(output, "SYNCED {token} {epoch} {offset}")?;
             }
             ["READ", token, offset] => {
-                if session.as_deref() != Some(*token) {
+                if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation READ"));
                 }
                 let offset = offset.parse::<u64>().map_err(|_| invalid("read offset"))?;
@@ -152,7 +167,7 @@ fn run() -> io::Result<()> {
                 } else { writeln!(output, "END")?; }
             }
             ["WATERMARK", token] => {
-                if session.as_deref() != Some(*token) {
+                if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation WATERMARK"));
                 }
                 writeln!(output, "NEXT {token} {}", log.next_offset())?;

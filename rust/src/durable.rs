@@ -160,7 +160,7 @@ impl Log {
             checked_file(&entry.path())?;
             let filename = entry.file_name();
             let s = filename.to_str().ok_or_else(|| bad("non-UTF8 name"))?;
-            if s == ".acked" { continue; }
+            if s == ".acked" || s == ".supervisor_epoch" { continue; }
             let stem = s.strip_suffix(".log").or_else(|| s.strip_suffix(".index"))
                 .or_else(|| s.strip_suffix(".index.tmp")).ok_or_else(|| bad("unexpected log file"))?;
             if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {

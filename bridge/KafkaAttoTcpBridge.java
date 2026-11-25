@@ -59,6 +59,7 @@ public final class KafkaAttoTcpBridge {
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
         private final String activationToken;
+        private final long generation;
         private long next;
         Disk(String binary, String directory) throws IOException {
             byte[] tokenBytes = new byte[16];
@@ -75,11 +76,18 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("invalid Rust recovery receipt");
                 String[] parts = greeting.split(" ");
                 next = Long.parseLong(parts[1]);
-                if (next > 100_000 || Long.parseLong(parts[2]) != 0)
+                long previousLogEpoch = Long.parseLong(parts[2]);
+                if (next > 100_000 || previousLogEpoch < 0)
                     throw new IOException("recovered offset or epoch unsupported");
                 write("FENCE " + activationToken);
-                if (!("FENCED " + activationToken).equals(line()))
-                    throw new IOException("Rust failed to bind this activation");
+                String admitted = line();
+                String prefix = "FENCED " + activationToken + " ";
+                if (!admitted.startsWith(prefix) ||
+                        !admitted.substring(prefix.length()).matches("[1-9][0-9]{0,17}"))
+                    throw new IOException("Rust failed to bind persisted supervisor generation");
+                generation = Long.parseLong(admitted.substring(prefix.length()));
+                if (generation <= previousLogEpoch)
+                    throw new IOException("supervisor generation rolled back");
                 if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
             } catch (Exception error) {
                 close(); throw new IOException("durable storage bootstrap rejected", error);
@@ -102,7 +110,7 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
         synchronized long next() { return next; }
-        String token() { return activationToken; }
+        String authority() { return activationToken + ":" + generation; }
         synchronized void append(long offset, byte[] input) throws IOException {
             if (closed.get() || !process.isAlive() || next != offset)
                 throw new IOException("stale actor-issued append offset");
@@ -110,8 +118,9 @@ public final class KafkaAttoTcpBridge {
             // Kafka magic-2 CRC excludes baseOffset; the actor supplied it.
             ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putLong(0, offset);
             try {
-                write("APPEND " + activationToken + " " + offset + " 0 " + HEX.formatHex(batch));
-                if (!("SYNCED " + activationToken + " " + offset).equals(line()))
+                write("APPEND " + activationToken + " " + offset + " " + generation + " " +
+                        HEX.formatHex(batch));
+                if (!("SYNCED " + activationToken + " " + generation + " " + offset).equals(line()))
                     throw new IOException("missing exact Rust fsync receipt");
                 next++;
             } catch (IOException error) { close(); throw error; }
@@ -198,7 +207,7 @@ public final class KafkaAttoTcpBridge {
                         }
                     }
                     write("BIND");
-                    write(disk.token());
+                    write(disk.authority());
                     if (!"BOUND".equals(line())) throw new IOException("Atto actor activation binding rejected");
                     write("SEAL");
                     if (!"SEALED".equals(line())) throw new IOException("actor seal rejected");
@@ -278,7 +287,7 @@ public final class KafkaAttoTcpBridge {
                     if (closed.get() || Thread.currentThread().isInterrupted())
                         throw new IOException("activation cancelled before actor COMMIT");
                     write("COMMIT");
-                    write(disk.token());
+                    write(disk.authority());
                     if (!"APPENDED".equals(line()) || closed.get())
 
                         throw new IOException("Atto actor did not commit after durable fsync");

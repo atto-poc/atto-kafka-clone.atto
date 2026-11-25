@@ -34,7 +34,7 @@ public final class KafkaDurableGuestDouble {
                     output.println("RESTORED");
                 } else if ("BIND".equals(line) && activationToken == null) {
                     String received = input.readLine();
-                    if (received == null || !received.matches("[0-9a-f]{32}")) {
+                    if (received == null || !received.matches("[0-9a-f]{32}:[1-9][0-9]{0,17}")) {
                         output.println("ERR"); return;
                     }
                     activationToken = received;
