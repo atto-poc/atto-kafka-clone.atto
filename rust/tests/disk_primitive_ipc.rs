@@ -352,6 +352,41 @@ fn corrupt_torn_or_missing_supervisor_epoch_ledger_refuses_ready() {
     }
 }
 #[test]
+fn runtime_issued_fence_rejects_stale_expected_generation_without_admission() {
+    let scratch = Scratch::new();
+    let mut child = Command::new(BIN).arg("--data-dir").arg(scratch.log())
+        .stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::inherit()).spawn().unwrap();
+    let mut input = BufWriter::new(child.stdin.take().unwrap());
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "RECOVERED 0 0");
+    writeln!(input, "EPOCH").unwrap(); input.flush().unwrap();
+    line.clear(); output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "EPOCH 0");
+    let token = "abcdef0123456789abcdef0123456789";
+    writeln!(input, "FENCE {token} 1").unwrap(); input.flush().unwrap();
+    line.clear(); output.read_line(&mut line).unwrap();
+    assert_eq!(line, "", "stale generation compare must never return FENCED");
+    assert!(!child.wait().unwrap().success());
+    drop(input); drop(output);
+    let mut new_process = Command::new(BIN).arg("--data-dir").arg(scratch.log())
+        .stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::inherit()).spawn().unwrap();
+    let mut input = BufWriter::new(new_process.stdin.take().unwrap());
+    let mut output = BufReader::new(new_process.stdout.take().unwrap());
+    line.clear(); output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "RECOVERED 0 0");
+    writeln!(input, "EPOCH").unwrap(); input.flush().unwrap();
+    line.clear(); output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "EPOCH 0", "failed compare must not advance epoch");
+    writeln!(input, "FENCE {token} 0").unwrap(); input.flush().unwrap();
+    line.clear(); output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), format!("FENCED {token} 1"));
+    new_process.kill().unwrap(); new_process.wait().unwrap();
+}
+#[test]
 fn malformed_request_never_yields_synced_receipt() {
     let scratch = Scratch::new();
     let mut child = Server::start(&scratch.log());

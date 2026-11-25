@@ -117,6 +117,23 @@ fn run() -> io::Result<()> {
         let command = buffer.trim_end_matches('\n');
         let pieces: Vec<&str> = command.split(' ').collect();
         match pieces.as_slice() {
+            ["EPOCH"] if session.is_none() => {
+                writeln!(output, "EPOCH {}", supervisor.current())?;
+            }
+            ["FENCE", token, expected] if session.is_none() => {
+                if token.len() != 32 || !token.bytes().all(|c|
+                    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                    return Err(invalid("invalid runtime-issued activation token"));
+                }
+                let expected = expected.parse::<u64>()
+                    .map_err(|_| invalid("invalid expected supervisor generation"))?;
+                if expected != supervisor.current() {
+                    return Err(invalid("stale supervisor generation compare"));
+                }
+                let generation = supervisor.advance()?;
+                session = Some(((*token).to_owned(), generation));
+                writeln!(output, "FENCED {token} {generation}")?;
+            }
             ["FENCE", token] if session.is_none() => {
                 if token.len() != 32 || !token.bytes().all(|c|
                     c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {

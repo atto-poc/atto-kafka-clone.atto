@@ -78,6 +78,8 @@ javac --release 21 -d "$tmp/classes" \
   "$root/bridge/KafkaWire.java" "$root/bridge/KafkaRecords.java" \
   "$root/bridge/KafkaRequests.java" "$root/bridge/KafkaResponses.java" \
   "$root/bridge/KafkaAttoTcpBridge.java"
+javac --release 21 -cp "$tmp/classes:$compiler_cp" -d "$tmp/classes" \
+  "$root/bridge/KafkaRuntimeSupervisorMain.java"
 javac --release 21 -cp "$tmp/classes:$client_cp" -d "$tmp/classes" \
   "$root/tests/official-client/KafkaOfficialClientContractTest.java"
 cargo build --offline --release --manifest-path "$root/rust/Cargo.toml" \
@@ -111,7 +113,7 @@ if ! cmp -s "$tmp/stale.out" "$root/guest/kafka_partition_durable_stale_commit.e
 fi
 echo "ATTO_KAFKA_STALE_COMMIT_REAL_GUEST=EXECUTED_PASS"
 start_broker() {
-  java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
+  java -cp "$tmp/classes:$compiler_cp" KafkaRuntimeSupervisorMain "$port" \
     --durable "$tmp/data/partition" "$disk" -- \
     java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
     > "$tmp/server.out" 2> "$tmp/server.err" &
@@ -123,6 +125,12 @@ start_broker() {
       return 1
     fi
     if grep -Fq "ATTO_KAFKA_EXPERIMENTAL_DURABLE=127.0.0.1:$port" "$tmp/server.err"; then
+      # A real runtime-supervisor admission must have completed before
+      # the bridge can announce loopback readiness.
+      if ! grep -Fq "ATTO_KAFKA_RUNTIME_SUPERVISOR_GENERATION=" "$tmp/server.err"; then
+        echo "ATTO_KAFKA_RUNTIME_SUPERVISOR_NOT_ADMITTED" >&2
+        return 1
+      fi
       return 0
     fi
     sleep 0.1
@@ -142,7 +150,12 @@ verify_generation_frames() {
     echo "DURABLE_SUPERVISOR_GENERATION=FAIL expected=$expected size=$bytes" >&2
     return 1
   fi
+  if ! grep -Fxq "ATTO_KAFKA_RUNTIME_SUPERVISOR_GENERATION=$expected" "$tmp/server.err"; then
+    echo "RUNTIME_SUPERVISOR_GENERATION_MISMATCH expected=$expected" >&2
+    return 1
+  fi
   echo "DURABLE_SUPERVISOR_GENERATION=VERIFIED generation=$expected"
+  echo "RUNTIME_SUPERVISOR_GENERATION=VERIFIED generation=$expected"
 }
 start_broker
 verify_generation_frames 1

@@ -52,19 +52,29 @@ public final class KafkaAttoTcpBridge {
 
     private KafkaAttoTcpBridge() { }
 
+    /** Runtime-owned (trusted-host) generation ticket boundary. */
+    interface SupervisorHooks extends AutoCloseable {
+        void bind(Disk disk) throws IOException;
+        CommitGuard beginIo();
+        @Override void close();
+    }
+    /** Synchronous authority check; callback may only enqueue, never block. */
+    interface CommitGuard { boolean enqueueCommit(Runnable enqueueOnly); }
+
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
-    private static final class Disk implements AutoCloseable {
+    static final class Disk implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private final String activationToken;
-        private final long generation;
+        private String activationToken;
+        private long generation;
+        private long previousLogEpoch;
         private long next;
         Disk(String binary, String directory) throws IOException {
-            byte[] tokenBytes = new byte[16];
-            new java.security.SecureRandom().nextBytes(tokenBytes);
-            activationToken = HEX.formatHex(tokenBytes);
+            this(binary, directory, false);
+        }
+        Disk(String binary, String directory, boolean runtimeManaged) throws IOException {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             process = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -76,18 +86,16 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("invalid Rust recovery receipt");
                 String[] parts = greeting.split(" ");
                 next = Long.parseLong(parts[1]);
-                long previousLogEpoch = Long.parseLong(parts[2]);
+                previousLogEpoch = Long.parseLong(parts[2]);
                 if (next > 100_000 || previousLogEpoch < 0)
                     throw new IOException("recovered offset or epoch unsupported");
-                write("FENCE " + activationToken);
-                String admitted = line();
-                String prefix = "FENCED " + activationToken + " ";
-                if (!admitted.startsWith(prefix) ||
-                        !admitted.substring(prefix.length()).matches("[1-9][0-9]{0,17}"))
-                    throw new IOException("Rust failed to bind persisted supervisor generation");
-                generation = Long.parseLong(admitted.substring(prefix.length()));
-                if (generation <= previousLogEpoch)
-                    throw new IOException("supervisor generation rolled back");
+                if (!runtimeManaged) {
+                    byte[] tokenBytes = new byte[16];
+                    new java.security.SecureRandom().nextBytes(tokenBytes);
+                    String legacyToken = HEX.formatHex(tokenBytes);
+                    write("FENCE " + legacyToken);
+                    acceptFence(legacyToken, line());
+                }
                 if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
             } catch (Exception error) {
                 close(); throw new IOException("durable storage bootstrap rejected", error);
@@ -110,7 +118,45 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
         synchronized long next() { return next; }
-        String authority() { return activationToken + ":" + generation; }
+        synchronized long currentGeneration() {
+            if (activationToken != null || closed.get())
+                throw new IllegalStateException("already fenced or closed");
+            try {
+                write("EPOCH");
+                String result = line();
+                if (!result.matches("EPOCH (0|[1-9][0-9]{0,17})"))
+                    throw new IOException("noncanonical storage epoch receipt");
+                return Long.parseLong(result.substring(6));
+            } catch (IOException error) { close(); throw new IllegalStateException(error); }
+        }
+        synchronized long fence(String token, long expectedPrevious) {
+            if (activationToken != null || closed.get() || token == null ||
+                    !token.matches("[0-9a-f]{32}"))
+                throw new SecurityException("invalid or already bound runtime activation");
+            try {
+                write("FENCE " + token + " " + expectedPrevious);
+                acceptFence(token, line());
+                if (generation != expectedPrevious + 1)
+                    throw new IOException("storage generation compare mismatch");
+                return generation;
+            } catch (IOException error) { close(); throw new IllegalStateException(error); }
+        }
+        private void acceptFence(String token, String admitted) throws IOException {
+            String prefix = "FENCED " + token + " ";
+            if (!admitted.startsWith(prefix) ||
+                    !admitted.substring(prefix.length()).matches("[1-9][0-9]{0,17}"))
+                throw new IOException("Rust failed to bind persisted supervisor generation");
+            long actual = Long.parseLong(admitted.substring(prefix.length()));
+            if (actual <= previousLogEpoch)
+                throw new IOException("supervisor generation rolled back");
+            activationToken = token;
+            generation = actual;
+        }
+        String authority() {
+            if (activationToken == null || generation <= 0)
+                throw new IllegalStateException("unfenced disk access");
+            return activationToken + ":" + generation;
+        }
         synchronized void append(long offset, byte[] input) throws IOException {
             if (closed.get() || !process.isAlive() || next != offset)
                 throw new IOException("stale actor-issued append offset");
@@ -161,13 +207,16 @@ public final class KafkaAttoTcpBridge {
         private final BufferedReader in;
         private final BufferedWriter out;
         private final Disk disk;
+        private final SupervisorHooks supervisorHooks;
         private final ExecutorService ordered;
+        private final ExecutorService commitPublisher;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
-        Guest(List<String> command, Disk disk) throws Exception {
+        Guest(List<String> command, Disk disk, SupervisorHooks supervisorHooks) throws Exception {
             this.disk = disk;
+            this.supervisorHooks = supervisorHooks;
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -177,6 +226,14 @@ public final class KafkaAttoTcpBridge {
                 t.setDaemon(true);
                 return t;
             });
+            // Only an enqueue runs under the runtime supervisor's generation
+            // monitor; actual guest stdin I/O happens on this bounded writer.
+            commitPublisher = new ThreadPoolExecutor(1, 1, 0,
+                    TimeUnit.SECONDS, new ArrayBlockingQueue<>(2), r -> {
+                Thread t = new Thread(r, "atto-kafka-supervisor-commit");
+                t.setDaemon(true);
+                return t;
+            }, new ThreadPoolExecutor.AbortPolicy());
             Thread errors = new Thread(() -> {
                 try (InputStream stream = process.getErrorStream()) {
                     byte[] buf = new byte[512];
@@ -283,13 +340,25 @@ public final class KafkaAttoTcpBridge {
                     if (!"APPENDED".equals(ack)) throw new IOException("bad ephemeral ACK");
                 } else {
                     if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
+                    CommitGuard ticket = supervisorHooks == null ? null : supervisorHooks.beginIo();
                     disk.append(offset, batch); // fsync must succeed before COMMIT is sent
                     if (closed.get() || Thread.currentThread().isInterrupted())
                         throw new IOException("activation cancelled before actor COMMIT");
-                    write("COMMIT");
-                    write(disk.authority());
+                    if (ticket == null) {
+                        // Clearly labeled M3 host-only legacy admission path.
+                        write("COMMIT");
+                        write(disk.authority());
+                    } else {
+                        boolean enqueued = ticket.enqueueCommit(() -> commitPublisher.execute(() -> {
+                            try {
+                                if (closed.get()) return;
+                                write("COMMIT");
+                                write(disk.authority());
+                            } catch (IOException failure) { close(); }
+                        }));
+                        if (!enqueued) throw new IOException("stale supervisor fsync completion denied");
+                    }
                     if (!"APPENDED".equals(line()) || closed.get())
-
                         throw new IOException("Atto actor did not commit after durable fsync");
                 }
                 expectedNextOffset++; // continuity witness, not an allocator
@@ -375,6 +444,8 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             ordered.shutdownNow();
+            commitPublisher.shutdownNow();
+            if (supervisorHooks != null) supervisorHooks.close();
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
@@ -508,7 +579,35 @@ public final class KafkaAttoTcpBridge {
         }
     }
 
+    private static Disk startDisk(String binary, String directory,
+                                  SupervisorHooks hooks) throws IOException {
+        Disk disk = new Disk(binary, directory, hooks != null);
+        try {
+            if (hooks != null) hooks.bind(disk);
+            return disk;
+        } catch (RuntimeException | IOException error) {
+            disk.close();
+            throw error;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        // A normal durable launch must use KafkaRuntimeSupervisorMain.
+        // Preserve the legacy bridge only when deliberately invoking the
+        // clearly marked test-double mode, never as a production fallback.
+        if (args.length > 1 && "--durable".equals(args[1]))
+            throw new SecurityException("durable Kafka requires runtime-supervisor launcher");
+        if (args.length > 1 && "--durable-host-only-test-double".equals(args[1])) {
+            args = args.clone();
+            args[1] = "--durable";
+        }
+        run(args, null);
+    }
+
+    /** Invoked by the compiler-backed runtime supervisor launcher. */
+    static void run(String[] args, SupervisorHooks supervisorHooks) throws Exception {
+        if (supervisorHooks != null && (args.length < 4 || !"--durable".equals(args[1])))
+            throw new IllegalArgumentException("runtime supervisor requires durable mode");
         if (args.length < 4 || !args[0].matches("[0-9]{1,5}"))
             throw new IllegalArgumentException("usage: PORT -- <guest...> or PORT --durable DIR RUST_BIN -- <guest...>");
         int port = Integer.parseInt(args[0]);
@@ -518,8 +617,8 @@ public final class KafkaAttoTcpBridge {
                 || (!durable && !"--".equals(args[1])))
             throw new IllegalArgumentException("invalid bridge mode");
         List<String> command = Arrays.asList(args).subList(durable ? 5 : 2, args.length);
-        try (Disk disk = durable ? new Disk(args[3], args[2]) : null;
-             Guest guest = new Guest(command, disk);
+        try (Disk disk = durable ? startDisk(args[3], args[2], supervisorHooks) : null;
+             Guest guest = new Guest(command, disk, supervisorHooks);
              ServerSocket listener = new ServerSocket()) {
             // SO_REUSEADDR permits an immediate loopback restart after SIGKILL
             // and lingering TIME_WAIT sockets. It is not SO_REUSEPORT; the
