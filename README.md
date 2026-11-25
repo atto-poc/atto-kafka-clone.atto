@@ -85,3 +85,17 @@ bash scripts/test-official-kafka-clients-real-atto.sh "$compiler" 19092 128
 
 A compiler build, actor fixture, or TCP protocol failure is an explicit
 failure. The test-only Java guest double is never substituted for real Atto.
+
+## M2 durable partition-log reference (not a native Atto broker)
+
+The new no-dependency Rust recovery oracle in rust/src/durable.rs implements
+bounded append-only segments, strict Kafka magic-2 and envelope CRC32C, index
+reconstruction, fsync barriers, tail-tear handling, offset/epoch validation,
+and corruption fail-closed behavior. Test with:
+cargo test --offline --manifest-path rust/Cargo.toml
+
+This is HOST-ONLY storage validation, not Atto actor durability. The Atto actor
+still uses ephemeral memory. Native asynchronous file capabilities, recovery
+before actor READY, actor-generation fencing, process-kill integration and a
+10,000-record official Kafka client test are outstanding. See
+docs/M2_DURABILITY_CONTRACT.md for the exact semantics and proof boundaries.
