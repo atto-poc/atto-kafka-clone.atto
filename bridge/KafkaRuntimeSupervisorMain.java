@@ -50,7 +50,15 @@ public final class KafkaRuntimeSupervisorMain {
             if (authority == null || active == null)
                 throw new SecurityException("Kafka supervisor has no active generation");
             var pending = authority.beginIo(active);
-            return enqueueOnly -> authority.enqueueCommitIfCurrent(pending, enqueueOnly);
+            return new KafkaAttoTcpBridge.CommitGuard() {
+                @Override public boolean enqueueCommit(Runnable enqueueOnly) {
+                    return authority.enqueueCommitIfCurrent(pending, enqueueOnly);
+                }
+                @Override public boolean dispatchIfCurrent(Runnable actorIngressOnly) {
+                    return authority.dispatchCommitIfCurrent(pending, actorIngressOnly);
+                }
+                @Override public void close() { pending.close(); }
+            };
         }
 
         @Override public void close() {
