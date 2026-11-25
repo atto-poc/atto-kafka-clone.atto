@@ -93,22 +93,33 @@ public final class KafkaOfficialClientContractTest {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3 || !"--port".equals(args[0])) {
-            throw new IllegalArgumentException(
-                    "usage: KafkaOfficialClientContractTest --port PORT RECORD_COUNT");
+        String phase = "both";
+        int startOffset = 0;
+        int arg = 0;
+        if (args.length == 4 && ("--produce-only".equals(args[0]) || "--consume-only".equals(args[0]))) {
+            phase = args[0].substring(2, args[0].length() - 5);
+            arg = 1;
+        } else if (args.length == 5 && ("--produce-from".equals(args[0]) || "--consume-from".equals(args[0]))) {
+            phase = args[0].substring(2, args[0].length() - 5);
+            startOffset = Integer.parseInt(args[1]);
+            arg = 2;
+        } else if (args.length != 3) {
+            throw new IllegalArgumentException("usage: [--produce-only|--consume-only|--produce-from N|--consume-from N] --port PORT COUNT");
         }
-        int port = Integer.parseInt(args[1]);
-        int count = Integer.parseInt(args[2]);
-        if (port < 1 || port > 65535 || count < 1 || count > 2000) {
+        if (!"--port".equals(args[arg])) throw new IllegalArgumentException("missing --port");
+        int port = Integer.parseInt(args[arg + 1]);
+        int count = Integer.parseInt(args[arg + 2]);
+        if (port < 1 || port > 65535 || count < 1 || count > 10000
+                || startOffset < 0 || startOffset + count > 100_000) {
             throw new IllegalArgumentException("invalid port/record count");
         }
         String bootstrap = "127.0.0.1:" + port;
         TopicPartition partition = new TopicPartition("events", 0);
         long sent = 0;
-        try (KafkaProducer<byte[], byte[]> producer = new KafkaProducer<>(
+        if (!"consume".equals(phase)) try (KafkaProducer<byte[], byte[]> producer = new KafkaProducer<>(
                 producerProperties(bootstrap))) {
             require(producer.partitionsFor("events").size() == 1, "metadata partitions");
-            for (int i = 0; i < count; i++) {
+            for (int i = startOffset; i < startOffset + count; i++) {
                 ProducerRecord<byte[], byte[]> record = new ProducerRecord<>(
                         "events", 0, null, key(i), payload(i));
                 record.headers().add("binary", headerValue(i));
@@ -120,23 +131,24 @@ public final class KafkaOfficialClientContractTest {
         }
 
         long received = 0;
-        try (KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(
+        if (!"produce".equals(phase)) try (KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(
                 consumerProperties(bootstrap))) {
             consumer.assign(java.util.List.of(partition));
-            consumer.seek(partition, 0);
+            consumer.seek(partition, startOffset);
             final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
             while (received < count && System.nanoTime() < end) {
                 ConsumerRecords<byte[],byte[]> records = consumer.poll(Duration.ofMillis(300));
                 for (ConsumerRecord<byte[],byte[]> record : records.records(partition)) {
-                    require(record.offset() == received, "consumer offset mismatch");
-                    require(Arrays.equals(record.value(), payload((int)received)),
-                            "binary payload mismatch at offset " + received);
-                    require(Arrays.equals(record.key(), key((int) received)),
-                            "binary key mismatch at offset " + received);
+                    int expectedOffset = startOffset + (int) received;
+                    require(record.offset() == expectedOffset, "consumer offset mismatch");
+                    require(Arrays.equals(record.value(), payload(expectedOffset)),
+                            "binary payload mismatch at offset " + expectedOffset);
+                    require(Arrays.equals(record.key(), key(expectedOffset)),
+                            "binary key mismatch at offset " + expectedOffset);
                     var header = record.headers().lastHeader("binary");
                     require(header != null && Arrays.equals(header.value(),
-                            headerValue((int) received)),
-                            "binary header mismatch at offset " + received);
+                            headerValue(expectedOffset)),
+                            "binary header mismatch at offset " + expectedOffset);
                     require(record.partition() == 0, "wrong consumer partition");
                     received++;
                 }
@@ -144,7 +156,8 @@ public final class KafkaOfficialClientContractTest {
             require(received == count, "missing records after poll");
         }
         System.out.println("OFFICIAL_KAFKA_JAVA_CLIENT_CONTRACT=PASS sent=" + sent +
-                " received=" + received + " topic=events partition=0 binary_key_value_headers=PASS");
+                " received=" + received + " topic=events partition=0 binary_key_value_headers=PASS" +
+                " phase=" + phase + " start_offset=" + startOffset);
         System.out.println("CLIENT_TEST_PROVENANCE=EXTERNAL_ENDPOINT_ONLY; " +
                 "Atto guest execution must be proven independently");
     }

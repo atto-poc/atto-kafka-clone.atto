@@ -10,7 +10,7 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | --- | --- |
 | Atto actor partition smoke | **EXECUTED_PASS**: 4 Java/GraalVM JUnit tests, [private CI #43102868051](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43102868051), audited 362-blob compiler subset |
 | Kafka TCP wire parser | HOST_ONLY_EXECUTED_PASS; see hardening audit receipts |
-| Atto-owned durable log + fsync | NOT_IMPLEMENTED |
+| Experimental single-node durable Atto actor + Rust fsync helper | **PARTIAL_EXECUTED_PASS**: real Atto actor recovered **10,000/10,000 fsync-acknowledged Kafka records** after SIGKILL and continued to 11,000, [partial compiler carrier #43127975234](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43127975234); no native Atto async files or full compiler-tree certification |
 | Official Kafka Java producer/consumer via host-only test double | HOST_ONLY_EXECUTED_PASS: 128 records at e93707e7 (not a real Atto guest) |
 | Official Kafka producer/consumer via REAL Atto actor | **EXECUTED_PASS**: 128-record acceptance [CI #43103540428](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43103540428) and **1,000-record stress PASS** [CI #43104031670](https://github.com/zed-pkg-test/formal-methods-cross-check/actions/runs/43104031670), with exact binary keys/values/headers; NOT full compiler-tree certified |
 | KRaft metadata quorum | NOT_IMPLEMENTED |
@@ -88,8 +88,15 @@ reconstruction, fsync barriers, tail-tear handling, offset/epoch validation,
 and corruption fail-closed behavior. Test with:
 cargo test --offline --manifest-path rust/Cargo.toml
 
-This is HOST-ONLY storage validation, not Atto actor durability. The Atto actor
-still uses ephemeral memory. Native asynchronous file capabilities, recovery
-before actor READY, actor-generation fencing, process-kill integration and a
-10,000-record official Kafka client test are outstanding. See
-docs/M2_DURABILITY_CONTRACT.md for the exact semantics and proof boundaries.
+The Rust recovery oracle itself is HOST-ONLY. The original legacy Atto
+partition fixture remains ephemeral. PR #14 adds a SEPARATE real Atto actor
+with prepare -> Rust fsync -> actor commit, recovery before READY, and bounded
+indexed disk fetch. The private partial compiler carrier actually executed
+10,000 fsync-acknowledged Kafka records, SIGKILL, restart and byte-exact replay,
+followed by 1,000 more at continuous offsets: run #43127975234.
+
+The native Atto async file API, full compiler Git-tree certification, true
+supervisor-generation fencing, full-compiler-tree and native async file gates, power-failure proof,
+KRaft/ISR, public-network security and production deployment remain unproven.
+See docs/M2_DURABILITY_CONTRACT.md and docs/M2_ACTOR_DISK_INTEGRATION.md.
+Run the real guest gate with scripts/test-official-kafka-clients-durable-atto.sh.

@@ -49,16 +49,104 @@ public final class KafkaAttoTcpBridge {
 
     private KafkaAttoTcpBridge() { }
 
+    /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
+    private static final class Disk implements AutoCloseable {
+        private final Process process;
+        private final BufferedReader in;
+        private final BufferedWriter out;
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private long next;
+        Disk(String binary, String directory) throws IOException {
+            if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
+            process = new ProcessBuilder(binary, "--data-dir", directory)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
+            out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
+            try {
+                String greeting = line();
+                if (!greeting.matches("RECOVERED (0|[1-9][0-9]{0,17}) (0|[1-9][0-9]{0,17})"))
+                    throw new IOException("invalid Rust recovery receipt");
+                String[] parts = greeting.split(" ");
+                next = Long.parseLong(parts[1]);
+                if (next > 100_000 || Long.parseLong(parts[2]) != 0)
+                    throw new IOException("recovered offset or epoch unsupported");
+                if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
+            } catch (Exception error) {
+                close(); throw new IOException("durable storage bootstrap rejected", error);
+            }
+        }
+        private String line() throws IOException {
+            StringBuilder s = new StringBuilder();
+            while (s.length() <= 2 * MAX_GUEST_BATCH + 128) {
+                int ch = in.read();
+                if (ch < 0) throw new IOException("Rust disk primitive closed IPC");
+                if (ch == '\n') return s.toString();
+                if (ch < 32 || ch > 126) throw new IOException("invalid disk IPC byte");
+                s.append((char)ch);
+            }
+            throw new IOException("oversized disk response");
+        }
+        private void write(String value) throws IOException {
+            if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0)
+                throw new IOException("invalid IPC command");
+            out.write(value); out.write('\n'); out.flush();
+        }
+        synchronized long next() { return next; }
+        synchronized void append(long offset, byte[] input) throws IOException {
+            if (closed.get() || !process.isAlive() || next != offset)
+                throw new IOException("stale actor-issued append offset");
+            byte[] batch = input.clone();
+            // Kafka magic-2 CRC excludes baseOffset; the actor supplied it.
+            ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putLong(0, offset);
+            try {
+                write("APPEND " + offset + " 0 " + HEX.formatHex(batch));
+                if (!("SYNCED " + offset).equals(line()))
+                    throw new IOException("missing exact Rust fsync receipt");
+                next++;
+            } catch (IOException error) { close(); throw error; }
+        }
+        synchronized byte[] read(long offset) throws IOException {
+            if (closed.get() || !process.isAlive() || offset < 0 || offset > next)
+                throw new IOException("invalid durable disk read");
+            try {
+                write("READ " + offset);
+                String response = line();
+                if ("END".equals(response)) {
+                    if (offset != next) throw new IOException("missing committed record");
+                    return null;
+                }
+                if (!response.startsWith("BATCH ")) throw new IOException("invalid disk batch");
+                byte[] batch;
+                try { batch = HEX.parseHex(response.substring(6)); }
+                catch (IllegalArgumentException e) { throw new IOException("bad disk hex", e); }
+                List<KafkaWire.Batch> check = KafkaWire.parseBatches(batch);
+                if (check.size() != 1 || check.get(0).baseOffset() != offset
+                        || check.get(0).recordCount() != 1
+                        || check.get(0).lastOffsetDelta() != 0)
+                    throw new IOException("disk offset/record mismatch");
+                return batch;
+            } catch (IOException error) { close(); throw error; }
+        }
+        @Override public void close() {
+            if (!closed.compareAndSet(false, true)) return;
+            process.destroyForcibly();
+            try { in.close(); } catch (IOException ignored) { }
+            try { out.close(); } catch (IOException ignored) { }
+        }
+    }
+
     private static final class Guest implements AutoCloseable {
         private final Process process;
         private final BufferedReader in;
         private final BufferedWriter out;
+        private final Disk disk;
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
-        Guest(List<String> command) throws Exception {
+        Guest(List<String> command, Disk disk) throws Exception {
+            this.disk = disk;
             if (command == null || command.isEmpty()) throw new IOException("missing Atto guest command");
             process = new ProcessBuilder(command).start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
@@ -85,7 +173,27 @@ public final class KafkaAttoTcpBridge {
             errors.setDaemon(true);
             errors.start();
             try {
-                String ready = execute(() -> line(), 20_000);
+                String ready = execute(() -> {
+                    String hello = line();
+                    if (disk == null) return hello;
+                    if (!"BOOTSTRAP".equals(hello)) throw new IOException("actor bootstrap missing");
+                    long remaining = disk.next();
+                    for (long unit : new long[]{1000, 100, 10, 1}) {
+                        while (remaining >= unit) {
+                            write("RESTORE_" + unit);
+                            if (!"RESTORED".equals(line())) throw new IOException("actor restore rejected");
+                            remaining -= unit;
+                        }
+                    }
+                    write("SEAL");
+                    if (!"SEALED".equals(line())) throw new IOException("actor seal rejected");
+                    String value = line();
+                    if (!"READY".equals(value)) throw new IOException("actor not READY");
+                    expectedNextOffset = disk.next();
+                    if (durableWatermarkRaw() != expectedNextOffset)
+                        throw new IOException("actor recovery mismatch");
+                    return value;
+                }, 20_000);
                 if (!"READY".equals(ready) || !process.isAlive())
                     throw new IOException("Atto actor guest failed startup");
             } catch (Exception failure) {
@@ -131,22 +239,66 @@ public final class KafkaAttoTcpBridge {
             if (batch.length == 0 || batch.length > MAX_GUEST_BATCH)
                 throw new IOException("Atto batch exceeds bounded IPC cap");
             return execute(() -> {
-                if (admittedBytes > MAX_LOG_BYTES - batch.length || expectedNextOffset >= MAX_RECORDS)
+                if ((disk == null && admittedBytes > MAX_LOG_BYTES - batch.length)
+                        || expectedNextOffset >= (disk == null ? MAX_RECORDS : 100_000))
                     throw new IOException("Atto append quota exceeded");
                 write("APPEND");
                 write(HEX.formatHex(batch));
-                String offsetLine = line(); // printed by Atto actor, not by Java
+                String offsetLine = line();
                 String ack = line();
-                if (!"APPENDED".equals(ack) || !offsetLine.matches("(0|[1-9][0-9]{0,17})"))
-                    throw new IOException("invalid Atto append ACK");
+                if (!offsetLine.matches("(0|[1-9][0-9]{0,17})"))
+                    throw new IOException("invalid Atto candidate offset");
                 long offset;
                 try { offset = Long.parseLong(offsetLine); }
                 catch (NumberFormatException invalid) { throw new IOException("bad Atto offset", invalid); }
                 if (offset != expectedNextOffset)
                     throw new IOException("Atto actor offset discontinuity: fail closed");
-                expectedNextOffset++; // verifier only; no host offset allocation
-                admittedBytes += batch.length; // host quota meter only, NOT offset authority
+                if (disk == null) {
+                    if (!"APPENDED".equals(ack)) throw new IOException("bad ephemeral ACK");
+                } else {
+                    if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
+                    disk.append(offset, batch); // fsync must succeed before COMMIT is sent
+                    write("COMMIT");
+                    if (!"APPENDED".equals(line()))
+                        throw new IOException("Atto actor did not commit after durable fsync");
+                }
+                expectedNextOffset++; // continuity witness, not an allocator
+                admittedBytes += batch.length;
                 return offset;
+            }, IPC_TIMEOUT_MS);
+        }
+
+        private long durableWatermarkRaw() throws IOException {
+            write("WATERMARK");
+            String candidate = line();
+            if (!candidate.matches("(0|[1-9][0-9]{0,17})"))
+                throw new IOException("invalid Atto actor watermark");
+            long value;
+            try { value = Long.parseLong(candidate); }
+            catch (NumberFormatException bad) { throw new IOException("watermark overflow", bad); }
+            if (!"WATERMARK".equals(line()) || value != expectedNextOffset
+                    || value != disk.next()) throw new IOException("actor/disk mismatch");
+            return value;
+        }
+        long watermark() throws IOException {
+            if (disk == null) return snapshot().size();
+            return execute(this::durableWatermarkRaw, IPC_TIMEOUT_MS);
+        }
+        List<byte[]> range(long from, int maxBytes, long highWatermark) throws IOException {
+            if (disk == null) return snapshot();
+            return execute(() -> {
+                if (from < 0 || from > highWatermark || highWatermark > expectedNextOffset
+                        || maxBytes < 0 || maxBytes > MAX_LOG_BYTES)
+                    throw new IOException("invalid authorized disk range");
+                ArrayList<byte[]> result = new ArrayList<>();
+                int bytes = 0;
+                for (long offset = from; offset < highWatermark && result.size() < 128; offset++) {
+                    byte[] batch = disk.read(offset);
+                    if (batch == null) throw new IOException("missing disk batch");
+                    if (batch.length > maxBytes - bytes) break;
+                    result.add(batch); bytes += batch.length;
+                }
+                return List.copyOf(result);
             }, IPC_TIMEOUT_MS);
         }
 
@@ -196,6 +348,7 @@ public final class KafkaAttoTcpBridge {
             process.destroyForcibly();
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
+            if (disk != null) disk.close();
         }
     }
 
@@ -268,15 +421,17 @@ public final class KafkaAttoTcpBridge {
             KafkaRequests.FetchedPartition p = fetch.partitions().get(0);
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
-            List<byte[]> snapshots = guest.snapshot();
-            long highWatermark = snapshots.size();
+            long highWatermark = guest.watermark();
             if (p.offset() > highWatermark)
                 throw new KafkaWire.Malformed("fetch offset out of range");
+            List<byte[]> snapshots = guest.range(p.offset(),
+                    Math.max(0, Math.min(p.maxBytes(), fetch.maxBytes())), highWatermark);
             ByteArrayOutputStream batches = new ByteArrayOutputStream();
             for (int i = 0; i < snapshots.size(); i++) {
-                if (i < p.offset()) continue;
+                long recordOffset = guest.disk == null ? i : p.offset() + i;
+                if (recordOffset < p.offset()) continue;
                 byte[] record = snapshots.get(i).clone();
-                ByteBuffer.wrap(record).order(ByteOrder.BIG_ENDIAN).putLong(0, i);
+                ByteBuffer.wrap(record).order(ByteOrder.BIG_ENDIAN).putLong(0, recordOffset);
                 if (record.length > p.maxBytes() - batches.size() ||
                         record.length > fetch.maxBytes() - batches.size()) break;
                 batches.writeBytes(record);
@@ -293,7 +448,7 @@ public final class KafkaAttoTcpBridge {
             KafkaRequests.OffsetQuery p = offsets.partitions().get(0);
             if (!TOPIC.equals(p.topic()) || p.partition() != PARTITION)
                 throw new KafkaWire.Malformed("unknown partition");
-            long next = guest.snapshot().size();
+            long next = guest.watermark();
             long resolved;
             if (p.timestamp() == -1L) resolved = next;
             else if (p.timestamp() == -2L) resolved = 0L;
@@ -323,20 +478,29 @@ public final class KafkaAttoTcpBridge {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 4 || !args[0].matches("[0-9]{1,5}") || !"--".equals(args[1]))
-            throw new IllegalArgumentException("usage: KafkaAttoTcpBridge PORT -- <real-atto-guest-command...>");
+        if (args.length < 4 || !args[0].matches("[0-9]{1,5}"))
+            throw new IllegalArgumentException("usage: PORT -- <guest...> or PORT --durable DIR RUST_BIN -- <guest...>");
         int port = Integer.parseInt(args[0]);
         if (port < 1 || port > 65535) throw new IllegalArgumentException("invalid port");
-        List<String> command = Arrays.asList(args).subList(2, args.length);
-        try (Guest guest = new Guest(command);
+        boolean durable = "--durable".equals(args[1]);
+        if ((durable && (args.length < 7 || !"--".equals(args[4])))
+                || (!durable && !"--".equals(args[1])))
+            throw new IllegalArgumentException("invalid bridge mode");
+        List<String> command = Arrays.asList(args).subList(durable ? 5 : 2, args.length);
+        try (Disk disk = durable ? new Disk(args[3], args[2]) : null;
+             Guest guest = new Guest(command, disk);
              ServerSocket listener = new ServerSocket()) {
-            listener.setReuseAddress(false);
+            // SO_REUSEADDR permits an immediate loopback restart after SIGKILL
+            // and lingering TIME_WAIT sockets. It is not SO_REUSEPORT; the
+            // Rust writer lock still rejects competing partition ownership.
+            listener.setReuseAddress(durable);
             listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), MAX_CLIENTS);
             Semaphore clients = new Semaphore(MAX_CLIENTS);
             ThreadPoolExecutor pool = new ThreadPoolExecutor(MAX_CLIENTS, MAX_CLIENTS,
                     0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_CLIENTS),
                     new ThreadPoolExecutor.AbortPolicy());
-            System.err.println("ATTO_KAFKA_EXPERIMENTAL_EPHEMERAL=127.0.0.1:" + port);
+            System.err.println((durable ? "ATTO_KAFKA_EXPERIMENTAL_DURABLE=" :
+                    "ATTO_KAFKA_EXPERIMENTAL_EPHEMERAL=") + "127.0.0.1:" + port);
             try {
                 while (true) {
                     Socket accepted = listener.accept();
