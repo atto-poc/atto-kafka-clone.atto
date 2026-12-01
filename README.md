@@ -118,3 +118,27 @@ Keep state in explicit owners; use typed operations and bounded queues, with det
 
 Suggested layout: `src/` domain and adapters; `tests/` fixtures; `formal/` models; `bench/` workloads; `docs/` evidence. See [Atto specification](https://github.com/atto-lang/atto-spec) and [POC conformance](https://github.com/atto-poc/atto-poc-conformance).
 <!-- /atto-poc-roadmap-v1 -->
+
+<!-- atto-poc-implementation-v2 -->
+## Detailed implementation design (proposed)
+
+### Components and ownership
+Partition actor, append log, offset index, group coordinator, protocol adapter. Typed message contracts, explicit owners, bounded buffers.
+
+### Algorithm and implementation order
+Preserve existing staged Kafka compatibility gates. Prioritize Atto-owned durable segment append and recovery before quorum or exactly-once claims; use length/checksum-framed records and acknowledge according to documented fsync policy. Then implement group offsets and rebalance.
+
+### Executable acceptance workload
+Run pinned official Java clients against real guest; append binary payloads, restart, verify offsets/headers, reject truncated records and compare committed prefix; separately test group rebalance.
+
+### Formal obligations
+Check monotonic offsets, acknowledged prefix durability under specified fsync/crash model and fenced group generations. Document assumptions, bounds, solver and counterexamples; model results do not certify compiled guests.
+
+### Benchmark
+Producer/consumer throughput, fsync p99, disk bytes, lag and rebalance latency. Pin workload, source/compiler SHA, environment and actual runner; report raw samples, allocation and peak memory.
+
+### Delivery gates
+- Deterministic Atto fixture and independent oracle; negative cases.
+- Execute real guest, then add persistence/transport and interruption tests as applicable.
+- Formal checks and applicable backend parity; AOT/zero-guest-GC require evidence. Host-only and zero-step CI are not executed guest evidence.
+<!-- /atto-poc-implementation-v2 -->
