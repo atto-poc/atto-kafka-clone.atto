@@ -285,6 +285,11 @@ public final class KafkaWireTest {
         str(offsets, "events"); KafkaWire.putI32(offsets, 1);
         KafkaWire.putI32(offsets, 0); KafkaWire.putI64(offsets, -1);
         ok(KafkaRequests.listOffsetsV1(offsets.toByteArray()).partitions().size() == 1, "ListOffsets v1");
+        for (int replica : new int[]{-2, 0, 1, Integer.MAX_VALUE}) {
+            byte[] replicaQuery = offsets.toByteArray();
+            ByteBuffer.wrap(replicaQuery).putInt(0, replica);
+            bad(() -> KafkaRequests.listOffsetsV1(replicaQuery), "unsupported replica ListOffsets");
+        }
 
         KafkaWire.Cursor metadataResponse = new KafkaWire.Cursor(
                 KafkaResponses.metadataV0("events", 0, "127.0.0.1", 9092, 1));

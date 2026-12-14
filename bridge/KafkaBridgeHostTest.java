@@ -183,6 +183,12 @@ public final class KafkaBridgeHostTest {
                 f.atEnd();
             }
             ok(latest(server.port) == 1, "latest returns current actor offset");
+            byte[] replicaQuery = offsets(-1);
+            java.nio.ByteBuffer.wrap(replicaQuery).putInt(0, 0);
+            try (Socket reject = connect(server.port)) {
+                rejected(reject, 2, 1, 91, replicaQuery);
+            }
+            ok(latest(server.port) == 1, "replica query cannot disturb consumer offsets");
             try (Socket reject = connect(server.port)) {
                 rejected(reject, 0, 3, 3, produce(KafkaWireTest.validBatch(), "tx-not-supported"));
             }
