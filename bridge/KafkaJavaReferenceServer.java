@@ -89,6 +89,8 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
         }
         if (is(request, 0, 3)) {
             KafkaRequests.Produce produce = KafkaRequests.produceV3(request.body());
+            if (produce.transactionalId() != null || produce.acks() == -1)
+                throw new KafkaWire.Malformed("transactions and ISR acknowledgements unsupported");
             if (produce.partitions().size() != 1)
                 throw new KafkaWire.Malformed("one partition only");
             KafkaRequests.ProducedPartition incoming = produce.partitions().get(0);
@@ -101,7 +103,7 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
         }
         if (is(request, 1, 4)) {
             KafkaRequests.Fetch fetch = KafkaRequests.fetchV4(request.body());
-            if (fetch.replicaId() != -1 || fetch.partitions().size() != 1)
+            if (fetch.replicaId() != -1 || fetch.isolationLevel() != 0 || fetch.partitions().size() != 1)
                 throw new KafkaWire.Malformed("only consumer fetch supported");
             KafkaRequests.FetchedPartition wanted = fetch.partitions().get(0);
             if (!TOPIC.equals(wanted.topic()) || wanted.partition() != PARTITION)
