@@ -29,6 +29,9 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
             new ArrayBlockingQueue<>(MAX_CLIENTS),
             new ThreadPoolExecutor.AbortPolicy());
     private final Thread acceptor;
+    private final Object admission = new Object();
+    private final java.util.Set<Socket> active = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private boolean stopping; // guarded by admission
 
     private KafkaJavaReferenceServer(ServerSocket listener) {
         this.listener = listener;
@@ -153,6 +156,7 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
         } catch (IOException ignored) {
             // Closed/malformed/slow client. Never leak a permit.
         } finally {
+            active.remove(accepted);
             clients.release();
         }
     }
@@ -161,15 +165,19 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
         while (!listener.isClosed()) {
             try {
                 Socket incoming = listener.accept();
-                if (!clients.tryAcquire()) {
-                    incoming.close();
-                    continue;
-                }
-                try {
-                    workers.execute(() -> serveClient(incoming));
-                } catch (RuntimeException rejected) {
-                    clients.release();
-                    incoming.close();
+                synchronized (admission) {
+                    if (stopping || !clients.tryAcquire()) {
+                        incoming.close();
+                        continue;
+                    }
+                    active.add(incoming);
+                    try {
+                        workers.execute(() -> serveClient(incoming));
+                    } catch (RuntimeException rejected) {
+                        active.remove(incoming);
+                        clients.release();
+                        incoming.close();
+                    }
                 }
             } catch (SocketException stopped) {
                 if (!listener.isClosed()) System.err.println("Kafka reference listener fault");
@@ -181,8 +189,32 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
     }
 
     @Override public void close() throws IOException {
-        listener.close();
-        workers.shutdownNow();
+        IOException failure = null;
+        synchronized (admission) {
+            stopping = true;
+            try { listener.close(); } catch (IOException ex) { failure = ex; }
+            // Thread interruption alone does not unblock classic Socket reads.
+            // Close all admitted sockets, including workers not yet started.
+            for (Socket socket : active) {
+                try { socket.close(); }
+                catch (IOException ex) {
+                    if (failure == null) failure = ex; else failure.addSuppressed(ex);
+                }
+            }
+            workers.shutdownNow();
+        }
+        try {
+            acceptor.join(5_000);
+            if (acceptor.isAlive() || !workers.awaitTermination(5, TimeUnit.SECONDS))
+                throw new IOException("Kafka reference shutdown did not quiesce");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            IOException ex = new IOException("Kafka reference shutdown interrupted", interrupted);
+            if (failure == null) failure = ex; else failure.addSuppressed(ex);
+        } catch (IOException ex) {
+            if (failure == null) failure = ex; else failure.addSuppressed(ex);
+        }
+        if (failure != null) throw failure;
     }
 
     public static void main(String[] args) throws Exception {

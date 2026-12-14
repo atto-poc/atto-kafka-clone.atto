@@ -199,6 +199,26 @@ public final class KafkaJavaReferenceServerTest {
             ok(later != null, "malformed client does not poison healthy clients");
             ok(server.localPort() > 0, "loopback ephemeral port");
         }
+        // Explicit shutdown must retire connected workers, even when a client
+        // has sent only the beginning of its next frame.
+        try (KafkaJavaReferenceServer server = KafkaJavaReferenceServer.start(0);
+             Socket idle = new Socket("127.0.0.1", server.localPort());
+             Socket partial = new Socket("127.0.0.1", server.localPort())) {
+            idle.setSoTimeout(3000);
+            partial.setSoTimeout(3000);
+            ok(call(idle, 18, 0, 201, new byte[0]).getShort() == 0, "idle client admitted");
+            ok(call(partial, 18, 0, 202, new byte[0]).getShort() == 0, "partial client admitted");
+            partial.getOutputStream().write(new byte[]{0, 0, 0, 20, 0});
+            partial.getOutputStream().flush();
+            server.close();
+            for (Socket peer : List.of(idle, partial)) {
+                try { ok(peer.getInputStream().read() == -1, "shutdown retires live peer"); }
+                catch (java.net.SocketTimeoutException timeout) {
+                    throw new AssertionError("shutdown leaked a connected socket", timeout);
+                } catch (java.net.SocketException reset) { checks++; }
+            }
+            server.close(); // repeat close is safe
+        }
         System.out.println("KAFKA_JAVA_TCP_REFERENCE=PASS checks=" + checks
                 + " DURABILITY=NONE ATTO_GUEST=NOT_EXECUTED");
     }
