@@ -196,6 +196,23 @@ public final class KafkaWireTest {
         malformedRecord[66] = 6; // valueLength 3, but only one byte is present
         recalcCrc(malformedRecord);
         bad(() -> KafkaWire.parseBatches(malformedRecord), "CRC-valid malformed record still rejected");
+        // A first record cannot borrow bytes from the next record's region.
+        // Both records have valid local shapes when separately framed.
+        byte[] adjacent = new byte[]{14, 0, 0, 0, 1, 2, 65, 0,
+                                     14, 0, 0, 2, 1, 2, 66, 0};
+        KafkaRecords.validateUncompressed(adjacent, 0, adjacent.length, 2, 1);
+        ok(true, "two independent record regions admitted");
+        byte[] crossing = adjacent.clone();
+        crossing[0] = 10; // declare five body bytes; value/header lie beyond boundary
+        bad(() -> KafkaRecords.validateUncompressed(crossing, 0, crossing.length, 2, 1),
+                "record cannot read bytes of adjacent region");
+        byte[] zeroBody = adjacent.clone(); zeroBody[0] = 0;
+        bad(() -> KafkaRecords.validateUncompressed(zeroBody, 0, zeroBody.length, 2, 1),
+                "empty record cannot borrow adjacent bytes");
+        bad(() -> KafkaRecords.validateUncompressed(new byte[0], 0, 0, -1, 0),
+                "negative count rejected at public validator");
+        bad(() -> KafkaRecords.validateUncompressed(new byte[0], 0, 0, 0, -1),
+                "negative delta rejected at public validator");
         byte[] malformedCount = batch.clone();
         malformedCount[60] = 2;
         recalcCrc(malformedCount);
