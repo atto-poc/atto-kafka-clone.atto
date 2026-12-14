@@ -41,7 +41,64 @@ public final class KafkaPartitionReferenceTest {
         view.putInt(17, (int) crc.getValue());
         return bytes;
     }
+    // Independent dense payload model. Replay every length-five history
+    // rather than cloning internal state or reusing implementation checks.
+    private static void boundedRefinement() throws Exception {
+        byte[] a = batch();
+        byte[] b = a.clone();
+        b[b.length - 2] = 66;
+        KafkaWireTest.recalcCrc(b);
+        byte[] invalid = a.clone(); invalid[invalid.length - 2] ^= 1;
+        int histories = 0, transitions = 0;
+        for (int history = 0; history < 7*7*7*7*7; history++) {
+            KafkaPartitionReference actual = new KafkaPartitionReference();
+            java.util.ArrayList<byte[]> expected = new java.util.ArrayList<>();
+            int code = history;
+            for (int step = 0; step < 5; step++) {
+                int op = code % 7; code /= 7;
+                if (op == 0 || op == 1) {
+                    byte[] submitted = (op == 0 ? a : b).clone();
+                    long assigned = actual.append(submitted);
+                    if (assigned != expected.size()) throw new AssertionError("offset refinement");
+                    expected.add(submitted.clone());
+                    submitted[submitted.length - 2] ^= 1; // caller no longer owns log bytes
+                } else if (op == 2) {
+                    try { actual.append(invalid); throw new AssertionError("bad CRC accepted"); }
+                    catch (KafkaWire.Malformed rejected) { /* expected */ }
+                } else {
+                    int from = op == 3 ? 0 : op == 4 ? 1 : op == 5 ? expected.size() : expected.size() + 1;
+                    int budget = op == 3 ? 2*a.length : op == 4 ? a.length-1 : a.length;
+                    var snapshot = actual.snapshot(from, budget);
+                    int count = Math.min(Math.max(expected.size()-from,0), budget/a.length);
+                    if(snapshot.highWatermark()!=expected.size() || snapshot.batches().size()!=count)
+                        throw new AssertionError("snapshot length/watermark refinement");
+                    for(int i=0;i<count;i++){
+                        byte[] want = expected.get(from+i).clone();
+                        ByteBuffer.wrap(want).putLong(0,from+i);
+                        byte[] got = snapshot.batches().get(i);
+                        if(!java.util.Arrays.equals(want,got))throw new AssertionError("snapshot bytes refinement");
+                        got[got.length-2]^=1; // detached snapshot
+                    }
+                }
+                if(actual.recordCount()!=expected.size() || actual.highWatermark()!=expected.size()
+                        || actual.retainedBytes()!=expected.size()*a.length)
+                    throw new AssertionError("accounting refinement");
+                var all = actual.snapshot(0, 5*a.length);
+                if(all.highWatermark()!=expected.size() || all.batches().size()!=expected.size())
+                    throw new AssertionError("complete snapshot refinement");
+                for(int i=0;i<expected.size();i++){
+                    byte[] want = expected.get(i).clone(); ByteBuffer.wrap(want).putLong(0,i);
+                    if(!java.util.Arrays.equals(want,all.batches().get(i)))throw new AssertionError("retained bytes changed");
+                }
+                transitions++;
+            }
+            histories++;
+        }
+        if(histories!=16807 || transitions!=84035)throw new AssertionError("incomplete history inventory");
+        System.out.println("KAFKA_PARTITION_REFINEMENT histories="+histories+" transitions="+transitions);
+    }
     public static void main(String[] args) throws Exception {
+        boundedRefinement();
         KafkaPartitionReference ref = new KafkaPartitionReference();
         byte[] original = batch();
         ok(ref.append(original) == 0L, "first offset");
