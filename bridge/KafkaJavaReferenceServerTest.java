@@ -174,6 +174,9 @@ public final class KafkaJavaReferenceServerTest {
                     && f3.arrayCount(128) == 0 && f3.nullableBytes(65_536) == null,
                     "offset equals exclusive high watermark");
             f3.atEnd();
+            rejected(server.localPort(), 1, 4, fetch(3));
+            rejected(server.localPort(), 1, 4, fetch(Long.MAX_VALUE));
+            ok(call(consumer, 1, 4, 112, fetch(2)) != null, "exclusive watermark remains a valid empty fetch");
 
             byte[] replicaQuery = offsets(-1);
             java.nio.ByteBuffer.wrap(replicaQuery).putInt(0, 0);

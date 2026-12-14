@@ -114,6 +114,8 @@ public final class KafkaJavaReferenceServer implements AutoCloseable {
             int budget = Math.min(KafkaWire.MAX_FRAME - 1024,
                     Math.min(fetch.maxBytes(), wanted.maxBytes()));
             KafkaPartitionReference.Snapshot snapshot = partition.snapshot(wanted.offset(), budget);
+            if (wanted.offset() > snapshot.highWatermark())
+                throw new KafkaWire.Malformed("fetch offset out of range");
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             for (byte[] batch : snapshot.batches()) bytes.writeBytes(batch);
             byte[] batches = bytes.size() == 0 ? null : bytes.toByteArray();
