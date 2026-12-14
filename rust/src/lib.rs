@@ -65,6 +65,7 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 }
+/// Stored uncompressed batch profile: sparse and empty compacted batches are valid.
 pub fn inspect_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
     if bytes.len() < 61 || bytes.len() > 8 * 1024 * 1024 { return Err("size"); }
     let length = i32::from_be_bytes(bytes[8..12].try_into().map_err(|_| "length")?);
@@ -80,7 +81,8 @@ pub fn inspect_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
     let leader_epoch = i32::from_be_bytes(bytes[12..16].try_into().map_err(|_| "epoch")?);
     let delta = i32::from_be_bytes(bytes[23..27].try_into().map_err(|_| "delta")?);
     let count = i32::from_be_bytes(bytes[57..61].try_into().map_err(|_| "count")?);
-    if base < 0 || delta < 0 || count < 1 || count > 100_000 || delta < count - 1 {
+    if base < 0 || delta < 0 || base.checked_add(i64::from(delta)).is_none()
+        || !(0..=100_000).contains(&count) || (count > 0 && delta < count - 1) {
         return Err("invalid offset/record count");
     }
     let mut region = Cursor::new(&bytes[61..]);
@@ -108,4 +110,15 @@ pub fn inspect_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
     }
     if region.left() != 0 { return Err("trailing batch"); }
     Ok(BatchInfo { base_offset: base, last_offset_delta: delta, record_count: count, leader_epoch })
+}
+
+ 
+/// Append-only Produce profile: nonempty contiguous offsets. The common
+/// inspector already checks every relative offset is strictly increasing.
+pub fn inspect_produce_magic2(bytes: &[u8]) -> Result<BatchInfo, &'static str> {
+    let info = inspect_magic2(bytes)?;
+    if info.record_count == 0 || i64::from(info.record_count) != i64::from(info.last_offset_delta) + 1 {
+        return Err("noncontiguous Produce offsets");
+    }
+    Ok(info)
 }
