@@ -120,7 +120,7 @@ public final class KafkaRequests {
     public static ListOffsets listOffsetsV1(byte[] body) throws KafkaWire.Malformed {
         KafkaWire.Cursor c = new KafkaWire.Cursor(body);
         int replicaId = c.i32();
-        if (replicaId < -1) throw new KafkaWire.Malformed("invalid replica");
+        if (replicaId != -1) throw new KafkaWire.Malformed("only consumer ListOffsets supported");
         int nTopics = c.arrayCount(KafkaWire.MAX_TOPICS);
         List<OffsetQuery> parts = new ArrayList<>();
         Set<String> seen = new HashSet<>();

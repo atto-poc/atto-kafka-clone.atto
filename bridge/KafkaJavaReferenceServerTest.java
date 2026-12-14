@@ -175,6 +175,9 @@ public final class KafkaJavaReferenceServerTest {
                     "offset equals exclusive high watermark");
             f3.atEnd();
 
+            byte[] replicaQuery = offsets(-1);
+            java.nio.ByteBuffer.wrap(replicaQuery).putInt(0, 0);
+            rejected(server.localPort(), 2, 1, replicaQuery);
             // Unsupported semantic modes must be rejected before log mutation.
             rejected(server.localPort(), 0, 3, produce(original, "tx", 1));
             rejected(server.localPort(), 0, 3, produce(original, null, -1));
