@@ -208,7 +208,7 @@ public final class KafkaWireTest {
                 "stored compacted tail keeps original last offset");
         bad(() -> KafkaRequests.produceV3(produceBody(compactedTail)),
                 "Produce cannot invent a later offset");
-        byte[] emptyCompacted = Arrays.copyOf(batch, KafkaWire.BATCH_HEADER_SIZE);
+        byte[] emptyCompacted = Arrays.copyOf(batch, 61); // magic-2 fixed header bytes
         ByteBuffer emptyHeader = ByteBuffer.wrap(emptyCompacted).order(ByteOrder.BIG_ENDIAN);
         emptyHeader.putInt(8, emptyCompacted.length - 12);
         emptyHeader.putInt(23, 3);
