@@ -55,6 +55,8 @@ public final class KafkaAttoTcpBridge {
         private final BufferedWriter out;
         private final ExecutorService ordered;
         private final AtomicBoolean closed = new AtomicBoolean();
+        // Bounded verification witnesses only: the guest retains the actual records.
+        private final ArrayList<byte[]> witnesses = new ArrayList<>();
         private long admittedBytes = 0;
         private long expectedNextOffset = 0; // validation witness only; Atto actor allocates offsets
 
@@ -144,6 +146,7 @@ public final class KafkaAttoTcpBridge {
                 catch (NumberFormatException invalid) { throw new IOException("bad Atto offset", invalid); }
                 if (offset != expectedNextOffset)
                     throw new IOException("Atto actor offset discontinuity: fail closed");
+                witnesses.add(java.security.MessageDigest.getInstance("SHA-256").digest(batch));
                 expectedNextOffset++; // verifier only; no host offset allocation
                 admittedBytes += batch.length; // host quota meter only, NOT offset authority
                 return offset;
@@ -160,7 +163,7 @@ public final class KafkaAttoTcpBridge {
                     write("NEXT");
                     String reply = line();
                     if ("END".equals(reply)) {
-                        if (values.size() != expectedNextOffset)
+                        if (values.size() != expectedNextOffset || used != admittedBytes)
                             throw new IOException("Atto snapshot lost/mismatched records");
                         return List.copyOf(values);
                     }
@@ -182,6 +185,9 @@ public final class KafkaAttoTcpBridge {
                     } catch (KafkaWire.Malformed malformed) {
                         throw new IOException("corrupt Atto record", malformed);
                     }
+                    if (i >= witnesses.size() || !java.security.MessageDigest.isEqual(
+                            witnesses.get(i), java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
+                        throw new IOException("Atto snapshot record identity mismatch");
                     used += bytes.length;
                     if (used > MAX_LOG_BYTES) throw new IOException("Atto log read quota exceeded");
                     values.add(bytes);

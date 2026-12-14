@@ -258,10 +258,17 @@ public final class KafkaBridgeHostTest {
                 try (Socket s = connect(server.port)) {
                     rejected(s, 0, 3, 21, produce(KafkaWireTest.validBatch(), null));
                 }
-            } else if (mode.equals("bad-hex") || mode.equals("missing")) {
+            } else if (mode.equals("bad-hex") || mode.equals("missing") || mode.equals("substitute") || mode.equals("reorder")) {
                 try (Socket s = connect(server.port)) {
                     ok(ackBase(exchange(s, 0, 3, 22, produce(KafkaWireTest.validBatch(), null))) == 0,
                             "mock append before corrupt fetch");
+                    if (mode.equals("reorder")) {
+                        byte[] second = KafkaWireTest.validBatch();
+                        second[second.length - 2] ^= 1;
+                        KafkaWireTest.recalcCrc(second);
+                        ok(ackBase(exchange(s, 0, 3, 24, produce(second, null))) == 1,
+                                "distinct second append before reordered snapshot");
+                    }
                     rejected(s, 1, 4, 23, fetch(0));
                 }
             }
@@ -292,6 +299,12 @@ public final class KafkaBridgeHostTest {
                     if (mode.equals("missing")) out.println("END");
                     else if (mode.equals("bad-hex") && cursor < batches.size()) out.println("THIS_IS_NOT_HEX");
                     else if (cursor == batches.size()) out.println("END");
+                    else if (mode.equals("substitute")) {
+                        byte[] changed = HEX.parseHex(batches.get(cursor++));
+                        changed[changed.length - 2] ^= 1;
+                        KafkaWireTest.recalcCrc(changed);
+                        out.println(HEX.formatHex(changed));
+                    } else if (mode.equals("reorder")) out.println(batches.get(batches.size() - 1 - cursor++));
                     else out.println(batches.get(cursor++));
                 }
                 case "STOP" -> { return; }
@@ -310,6 +323,8 @@ public final class KafkaBridgeHostTest {
         brokenGuest("bad-ack");
         brokenGuest("bad-hex");
         brokenGuest("missing");
+        brokenGuest("substitute");
+        brokenGuest("reorder");
         System.out.println("HOST_ONLY_KAFKA_BRIDGE_PASS assertions=" + checks
                 + " actor=TEST_DOUBLE ATTO_GUEST=NOT_EXECUTED");
     }
