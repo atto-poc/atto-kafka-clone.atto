@@ -200,6 +200,32 @@ public final class KafkaWireTest {
         malformedCount[60] = 2;
         recalcCrc(malformedCount);
         bad(() -> KafkaWire.parseBatches(malformedCount), "CRC-valid record count mismatch");
+        // Compaction retains the original last offset, even if the tail is removed.
+        byte[] compactedTail = batch.clone();
+        ByteBuffer.wrap(compactedTail).order(ByteOrder.BIG_ENDIAN).putInt(23, 3);
+        recalcCrc(compactedTail);
+        ok(KafkaWire.parseBatches(compactedTail).get(0).lastOffsetDelta() == 3,
+                "stored compacted tail keeps original last offset");
+        bad(() -> KafkaRequests.produceV3(produceBody(compactedTail)),
+                "Produce cannot invent a later offset");
+        byte[] emptyCompacted = Arrays.copyOf(batch, KafkaWire.BATCH_HEADER_SIZE);
+        ByteBuffer emptyHeader = ByteBuffer.wrap(emptyCompacted).order(ByteOrder.BIG_ENDIAN);
+        emptyHeader.putInt(8, emptyCompacted.length - 12);
+        emptyHeader.putInt(23, 3);
+        emptyHeader.putInt(57, 0);
+        recalcCrc(emptyCompacted);
+        ok(KafkaWire.parseBatches(emptyCompacted).get(0).recordCount() == 0,
+                "empty compacted batch is structurally valid");
+        bad(() -> KafkaRequests.produceV3(produceBody(emptyCompacted)),
+                "Produce must contain at least one record");
+        byte[] sparseFirst = batch.clone();
+        ByteBuffer.wrap(sparseFirst).order(ByteOrder.BIG_ENDIAN).putInt(23, 1);
+        sparseFirst[64] = 2; // sole record offsetDelta 1 (zig-zag encoded)
+        recalcCrc(sparseFirst);
+        ok(KafkaWire.parseBatches(sparseFirst).get(0).lastOffsetDelta() == 1,
+                "stored batch may omit first record");
+        bad(() -> KafkaRequests.produceV3(produceBody(sparseFirst)),
+                "Produce cannot start at nonzero relative offset");
         byte[] compressed = batch.clone();
         compressed[22] = 1; // gzip compression bit (without compression)
         recalcCrc(compressed);
