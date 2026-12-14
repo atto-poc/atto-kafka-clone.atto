@@ -73,10 +73,7 @@ public final class KafkaRequests {
                 byte[] records = c.nullableBytes(KafkaWire.MAX_FRAME);
                 if (records == null || records.length == 0)
                     throw new KafkaWire.Malformed("no record batches");
-                for (KafkaWire.Batch batch : KafkaWire.parseBatches(records)) {
-                    if ((batch.attributes() & 0x7) != 0)
-                        throw new KafkaWire.Malformed("compressed records not yet supported");
-                }
+                KafkaWire.parseProduceBatches(records);
                 parts.add(new ProducedPartition(topic, partition, records));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS)
                     throw new KafkaWire.Malformed("total partition count exceeds cap");
