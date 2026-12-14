@@ -97,8 +97,99 @@ public final class KafkaPartitionReferenceTest {
         if(histories!=16807 || transitions!=84035)throw new AssertionError("incomplete history inventory");
         System.out.println("KAFKA_PARTITION_REFINEMENT histories="+histories+" transitions="+transitions);
     }
+    // A recorded operation interval and result. Real-time precedence is
+    // checked independently of which monitor acquisition actually won.
+    private record Event(long begin,long end,boolean append,byte[] input,
+                         long offset,long from,int budget,KafkaPartitionReference.Snapshot snapshot) {}
+    private static boolean linearizable(java.util.List<Event> events,int used,
+                                        java.util.List<byte[]> log) {
+        if(used==(1<<events.size())-1)return true;
+        for(int i=0;i<events.size();i++){
+            if((used&(1<<i))!=0)continue;
+            Event e=events.get(i);
+            boolean blocked=false;
+            for(int j=0;j<events.size();j++)
+                if((used&(1<<j))==0 && events.get(j).end()<e.begin())blocked=true;
+            if(blocked)continue;
+            var next=new java.util.ArrayList<byte[]>(log);
+            if(e.append()){
+                if(e.offset()!=log.size())continue;
+                byte[] owned=e.input().clone();
+                ByteBuffer.wrap(owned).putLong(0,e.offset());
+                next.add(owned);
+            }else{
+                if(e.snapshot().highWatermark()!=log.size())continue;
+                int remaining=e.budget();
+                var expected=new java.util.ArrayList<byte[]>();
+                for(long k=e.from();k<log.size();k++){
+                    byte[] b=log.get((int)k);
+                    if(b.length>remaining)break;
+                    remaining-=b.length;expected.add(b);
+                }
+                if(expected.size()!=e.snapshot().batches().size())continue;
+                boolean equal=true;
+                for(int k=0;k<expected.size();k++)
+                    if(!java.util.Arrays.equals(expected.get(k),e.snapshot().batches().get(k)))equal=false;
+                if(!equal)continue;
+            }
+            if(linearizable(events,used|(1<<i),next))return true;
+        }
+        return false;
+    }
+    private static void concurrentRefinement() throws Exception {
+        var pool=java.util.concurrent.Executors.newFixedThreadPool(3);
+        int overlaps=0;
+        try{
+            for(int round=0;round<128;round++){
+                KafkaPartitionReference actual=new KafkaPartitionReference();
+                var clock=new java.util.concurrent.atomic.AtomicLong();
+                var barrier=new java.util.concurrent.CyclicBarrier(3);
+                var events=new java.util.concurrent.ConcurrentLinkedQueue<Event>();
+                var futures=new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for(int worker=0;worker<3;worker++){
+                    final int id=worker;
+                    futures.add(pool.submit(()->{
+                        byte[] input=batch();
+                        input[input.length-2]=(byte)(65+id);
+                        KafkaWireTest.recalcCrc(input);
+                        long begin=clock.incrementAndGet();
+                        barrier.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                        long offset=actual.append(input);
+                        events.add(new Event(begin,clock.incrementAndGet(),true,input,offset,0,0,null));
+                        long readBegin=clock.incrementAndGet();
+                        long from=id==0?0:1;
+                        int budget=id==2?input.length-1:2*input.length;
+                        var snapshot=actual.snapshot(from,budget);
+                        events.add(new Event(readBegin,clock.incrementAndGet(),false,null,0,from,budget,snapshot));
+                        return null;
+                    }));
+                }
+                for(var future:futures)future.get(10,java.util.concurrent.TimeUnit.SECONDS);
+                var history=new java.util.ArrayList<Event>(events);
+                if(history.size()!=6||!linearizable(history,0,List.of()))
+                    throw new AssertionError("nonlinearizable concurrent history "+round);
+                for(int i=0;i<history.size();i++)for(int j=i+1;j<history.size();j++){
+                    Event x=history.get(i),y=history.get(j);
+                    if(x.begin()<y.end()&&y.begin()<x.end())overlaps++;
+                }
+                // An impossible append result must not be accepted by the checker.
+                int index=0;
+                while(!history.get(index).append())index++;
+                Event e=history.get(index);
+                history.set(index,new Event(e.begin(),e.end(),true,e.input(),99,0,0,null));
+                if(linearizable(history,0,List.of()))throw new AssertionError("checker accepted forged offset");
+            }
+        }finally{
+            pool.shutdownNow();
+            if(!pool.awaitTermination(5,java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("executor leaked");
+        }
+        if(overlaps<128)throw new AssertionError("missing concurrent intervals");
+        System.out.println("KAFKA_CONCURRENT_REFINEMENT histories=128 operations=768 forged_offsets_rejected=128 overlaps="+overlaps);
+    }
     public static void main(String[] args) throws Exception {
         boundedRefinement();
+        concurrentRefinement();
         KafkaPartitionReference ref = new KafkaPartitionReference();
         byte[] original = batch();
         ok(ref.append(original) == 0L, "first offset");
