@@ -1,3 +1,4 @@
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -45,6 +46,7 @@ public final class KafkaAttoTcpBridge {
     private static final int MAX_LOG_BYTES = 8 * 1024 * 1024;
     private static final int MAX_RECORDS = 4096;
     private static final long IPC_TIMEOUT_MS = 10_000;
+    private static final int MAX_RANGE_BYTES = 128 * MAX_GUEST_BATCH;
     private static final HexFormat HEX = HexFormat.of();
     private static final String TOPIC = "events";
     private static final int PARTITION = 0;
@@ -69,7 +71,7 @@ public final class KafkaAttoTcpBridge {
     /** Rust file syscall process. Not an offset allocator or Kafka ACK authority. */
     static final class Disk implements AutoCloseable {
         private final Process process;
-        private final BufferedReader in;
+        private final BufferedInputStream in;
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
         private String activationToken;
@@ -83,7 +85,7 @@ public final class KafkaAttoTcpBridge {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             process = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-            in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
+            in = new BufferedInputStream(process.getInputStream());
             out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
             try {
                 String greeting = line();
@@ -117,6 +119,28 @@ public final class KafkaAttoTcpBridge {
             }
             throw new IOException("oversized disk response");
         }
+        /**
+         * Decode one exact bounded binary storage frame. A reused four-byte
+         * scratch prefix avoids temporary allocations per record; neither a
+         * malformed length nor a partial payload can be treated as a batch.
+         * Kafka CRC, offsets and actor watermark are checked by readRange.
+         */
+        static byte[] readBoundedBatch(InputStream source, byte[] lengthPrefix,
+                                       int remainingBudget) throws IOException {
+            if (source == null || lengthPrefix == null || lengthPrefix.length != 4
+                    || remainingBudget < 0)
+                throw new IOException("invalid binary decoder arguments");
+            if (source.readNBytes(lengthPrefix, 0, 4) != 4)
+                throw new IOException("truncated binary range length");
+            int length = ByteBuffer.wrap(lengthPrefix).order(ByteOrder.BIG_ENDIAN).getInt();
+            if (length < 61 || length > MAX_GUEST_BATCH || length > remainingBudget)
+                throw new IOException("invalid bounded binary batch length");
+            byte[] batch = source.readNBytes(length);
+            if (batch.length != length)
+                throw new IOException("truncated binary batch");
+            return batch;
+        }
+
         private void write(String value) throws IOException {
             if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0)
                 throw new IOException("invalid IPC command");
@@ -199,6 +223,52 @@ public final class KafkaAttoTcpBridge {
                 return batch;
             } catch (IOException error) { close(); throw error; }
         }
+        /**
+         * Fetch a bounded, CRC-validated range under one physical Rust process
+         * round trip. Actor-issued watermark remains the authorization ceiling.
+         * The disk helper never allocates Kafka offsets or authorizes acks.
+         */
+        synchronized List<byte[]> readRange(long from, int limit, int maxBytes) throws IOException {
+            if (closed.get() || !process.isAlive() || activationToken == null
+                    || from < 0 || from > next || limit < 0 || limit > 128
+                    || maxBytes < 0 || maxBytes > MAX_RANGE_BYTES)
+                throw new IOException("invalid durable range request");
+            try {
+                write("READ_RANGE_BIN " + activationToken + " " + from + " " + limit + " " + maxBytes);
+                String prefix = "RANGE_BIN " + activationToken + " ";
+                String header = line();
+                if (!header.startsWith(prefix))
+                    throw new IOException("missing fenced range header");
+                String amount = header.substring(prefix.length());
+                if (!amount.matches("(0|[1-9][0-9]{0,2})"))
+                    throw new IOException("noncanonical range count");
+                int count = Integer.parseInt(amount);
+                if (count > limit || count > next - from)
+                    throw new IOException("range exceeds authorized request");
+                ArrayList<byte[]> result = new ArrayList<>(count);
+                int used = 0;
+                // Use one buffered byte stream for ASCII headers and binary
+                // frames; mixing Reader/InputStream can desynchronize Fetches.
+                byte[] lengthBytes = new byte[4];
+                for (int i = 0; i < count; i++) {
+                    byte[] batch = readBoundedBatch(in, lengthBytes, maxBytes - used);
+                    List<KafkaWire.Batch> validated = KafkaWire.parseBatches(batch);
+                    if (validated.size() != 1 || validated.get(0).baseOffset() != from + i
+                            || validated.get(0).recordCount() != 1
+                            || validated.get(0).lastOffsetDelta() != 0)
+                        throw new IOException("range record offset or framing mismatch");
+                    used += batch.length;
+                    result.add(batch);
+                }
+                if (!("END_RANGE_BIN " + activationToken).equals(line()))
+                    throw new IOException("missing fenced binary range terminator");
+                return List.copyOf(result);
+            } catch (IOException error) {
+                close();
+                throw error;
+            }
+        }
+
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             process.destroyForcibly();
@@ -278,8 +348,7 @@ public final class KafkaAttoTcpBridge {
                             remaining -= unit;
                         }
                     }
-                    write("BIND");
-                    write(disk.authority());
+                    writePair("BIND", disk.authority());
                     if (!"BOUND".equals(line())) throw new IOException("Atto actor activation binding rejected");
                     write("SEAL");
                     if (!"SEALED".equals(line())) throw new IOException("actor seal rejected");
@@ -316,6 +385,16 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
 
+        /** Both actor IPC lines are one pipe flush; the actor still sees two messages. */
+        private void writePair(String first, String second) throws IOException {
+            if (first.indexOf('\r') >= 0 || first.indexOf('\n') >= 0
+                    || second.indexOf('\r') >= 0 || second.indexOf('\n') >= 0)
+                throw new IOException("invalid IPC value");
+            out.write(first); out.write('\n');
+            out.write(second); out.write('\n');
+            out.flush();
+        }
+
         private <T> T execute(Callable<T> action, long timeout) throws IOException {
             if (closed.get() || !process.isAlive()) throw new IOException("Atto guest not available");
             Future<T> future = ordered.submit(action);
@@ -340,8 +419,7 @@ public final class KafkaAttoTcpBridge {
                 if ((disk == null && admittedBytes > MAX_LOG_BYTES - batch.length)
                         || expectedNextOffset >= (disk == null ? MAX_RECORDS : 100_000))
                     throw new IOException("Atto append quota exceeded");
-                write("APPEND");
-                write(HEX.formatHex(batch));
+                writePair("APPEND", HEX.formatHex(batch));
                 String offsetLine = line();
                 String ack = line();
                 if (!offsetLine.matches("(0|[1-9][0-9]{0,17})"))
@@ -362,8 +440,7 @@ public final class KafkaAttoTcpBridge {
                             throw new IOException("activation cancelled before actor COMMIT");
                         if (ticket == null) {
                             // Explicit legacy host-only double, no runtime ticket.
-                            write("COMMIT");
-                            write(disk.authority());
+                            writePair("COMMIT", disk.authority());
                         } else {
                             boolean enqueued = ticket.enqueueCommit(
                                     () -> commitPublisher.execute(() -> {
@@ -373,8 +450,7 @@ public final class KafkaAttoTcpBridge {
                                     boolean dispatched = ticket.dispatchIfCurrent(() -> {
                                         if (closed.get()) return;
                                         try {
-                                            write("COMMIT");
-                                            write(disk.authority());
+                                            writePair("COMMIT", disk.authority());
                                         } catch (IOException failure) {
                                             throw new java.io.UncheckedIOException(failure);
                                         }
@@ -423,15 +499,9 @@ public final class KafkaAttoTcpBridge {
                 if (from < 0 || from > highWatermark || highWatermark > expectedNextOffset
                         || maxBytes < 0 || maxBytes > MAX_LOG_BYTES)
                     throw new IOException("invalid authorized disk range");
-                ArrayList<byte[]> result = new ArrayList<>();
-                int bytes = 0;
-                for (long offset = from; offset < highWatermark && result.size() < 128; offset++) {
-                    byte[] batch = disk.read(offset);
-                    if (batch == null) throw new IOException("missing disk batch");
-                    if (batch.length > maxBytes - bytes) break;
-                    result.add(batch); bytes += batch.length;
-                }
-                return List.copyOf(result);
+                int count = (int) Math.min(128L, highWatermark - from);
+                if (count == 0 || maxBytes == 0) return List.of();
+                return disk.readRange(from, count, Math.min(MAX_RANGE_BYTES, maxBytes));
             }, IPC_TIMEOUT_MS);
         }
 

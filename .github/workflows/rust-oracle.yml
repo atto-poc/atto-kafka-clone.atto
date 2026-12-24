@@ -38,3 +38,9 @@ jobs:
           echo "ATTO_GUEST=NOT_EXECUTED"
       - name: Run independent dependency-free Rust oracle
         run: cargo test --offline --manifest-path rust/Cargo.toml -- --nocapture
+      - name: Measure bounded Fetch IPC (HOST_ONLY, informational)
+        if: ${{ startsWith(github.head_ref, 'perf/') }}
+        run: |
+          cargo test --offline --release --manifest-path rust/Cargo.toml \
+            --test disk_primitive_ipc benchmark_single_record_vs_fenced_range_fetch \
+            -- --ignored --nocapture
