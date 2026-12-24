@@ -68,10 +68,17 @@ public final class KafkaAttoTcpBridge {
         // Only a test-only binary compiled with Cargo feature fault-injection
         // recognizes this environment variable. Production binary ignores it.
         Disk(String binary, String directory, String testFault) throws IOException {
+            this(binary, directory, testFault, null);
+        }
+        // Only package-private tests may provide an fsync-gate directory;
+        // production bridge main never calls this constructor.
+        Disk(String binary, String directory, String testFault, String testGateDir)
+                throws IOException {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             ProcessBuilder builder = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT);
             if (testFault != null) builder.environment().put("ATTO_KAFKA_TEST_FAULT", testFault);
+            if (testGateDir != null) builder.environment().put("ATTO_KAFKA_TEST_GATE_DIR", testGateDir);
             process = builder.start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
             out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
@@ -153,14 +160,19 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             process.destroyForcibly();
+            // Concurrent disk.append may be blocked on the same reader monitor.
+            // Wait for actual child termination BEFORE closing either pipe.
+            // If the kernel process is unkillable, its OS writer lease remains
+            // held and the next supervisor must refuse activation.
+            boolean stopped = false;
+            try { stopped = process.waitFor(5, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            if (!stopped) {
+                System.err.println("ATK3_DISK_PROCESS_UNQUIESCED=YES; writer lease remains held");
+                return;
+            }
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
-            try {
-                if (!process.waitFor(5, TimeUnit.SECONDS))
-                    System.err.println("ATK3_DISK_PROCESS_UNQUIESCED=YES; writer lease not released");
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 
@@ -401,10 +413,19 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             ordered.shutdownNow();
+            // Fence actor authority before quiescing its physical worker.
+            // Do not close buffered readers while async IPC may still be active.
             process.destroyForcibly();
+            if (disk != null) disk.close();
+            boolean stopped = false;
+            try { stopped = process.waitFor(5, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            if (!stopped) {
+                System.err.println("ATK3_ACTOR_PROCESS_UNQUIESCED=YES");
+                return;
+            }
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
-            if (disk != null) disk.close();
         }
     }
 

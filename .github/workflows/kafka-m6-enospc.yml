@@ -1,0 +1,57 @@
+name: M6 actual Linux tmpfs ENOSPC and actor/disk fail-closed recovery
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kafka-m6-enospc-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  linux-m6-enospc:
+    name: Real 8MiB tmpfs ENOSPC (Rust primitive + Java actor double)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify exact source HEAD/tree and Linux mount prerequisites
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "SOURCE_HEAD=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "GHA_RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          command -v sudo
+          command -v findmnt
+      - name: Real kernel ENOSPC on isolated mounted tmpfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-atk3-m6-enospc.sh
+          echo "M6_REAL_KERNEL_ENOSPC_SOURCE_GATE=EXECUTED_PASS"
+      - name: Verify release Rust disk worker has no test controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --offline --manifest-path rust/Cargo.toml \
+            --release --no-default-features --bin kafka_disk_primitive
+          test -x rust/target/release/kafka_disk_primitive
+          if strings rust/target/release/kafka_disk_primitive |
+            grep -Eq 'ATK3_M6_MOUNT_ROOT|ATTO_KAFKA_TEST_FAULT|ATTO_KAFKA_TEST_GATE_DIR'; then
+            echo "M6_RELEASE_TEST_CONTROLS_LEAKED=YES" >&2
+            exit 1
+          fi
+          echo "M6_RELEASE_DISK_WORKER_NO_TEST_CONTROLS=PASS"

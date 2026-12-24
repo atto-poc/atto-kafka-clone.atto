@@ -27,6 +27,7 @@ fn test_fault_phase() -> io::Result<Option<FaultPhase>> {
         "BEFORE_WRITE" => FaultPhase::BeforeWrite,
         "AFTER_HEADER_WRITE" => FaultPhase::AfterHeaderWrite,
         "AFTER_PAYLOAD_WRITE" => FaultPhase::AfterPayloadWrite,
+        "BLOCK_BEFORE_LOG_FSYNC" => FaultPhase::BeforeLogFsync,
         "AFTER_LOG_FSYNC" => FaultPhase::AfterLogFsync,
         "AFTER_INDEX_WRITE" => FaultPhase::AfterIndexWrite,
         "AFTER_INDEX_FSYNC" => FaultPhase::AfterIndexFsync,
@@ -35,6 +36,31 @@ fn test_fault_phase() -> io::Result<Option<FaultPhase>> {
     eprintln!("ATK3_FAULT_INJECTION_TEST_BINARY=ENABLED phase={raw}");
     Ok(Some(phase))
 }
+// Only explicit fault-injection builds may synchronize with this test gate.
+// Production binaries neither read the environment variable nor sleep here.
+#[cfg(feature = "fault-injection")]
+fn block_at_fsync_boundary() -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let raw = std::env::var_os("ATTO_KAFKA_TEST_GATE_DIR")
+        .ok_or_else(|| invalid("missing test gate directory"))?;
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() { return Err(invalid("test gate directory must be absolute")); }
+    let meta = fs::symlink_metadata(&dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid("unsafe test gate directory"));
+    }
+    let mut reached = OpenOptions::new().write(true).create_new(true)
+        .open(dir.join("reached"))?;
+    reached.write_all(b"BEFORE_LOG_FSYNC\n")?;
+    reached.sync_all()?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        if dir.join("release").exists() { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "test fsync barrier expired"))
+}
+
 const MAX_LINE: usize = 2 * 65536 + 128;
 const MAX_ACTOR_EPOCH: u64 = 2_147_483_647;
 const FENCE_ENTRY: usize = 16;
@@ -213,6 +239,9 @@ fn run() -> io::Result<()> {
                 let r = if let Some(fault) = test_fault {
                     log.append_fault_injected(offset, record_epoch, &record, Ack::Fsync, |phase| {
                         if phase == fault {
+                            if phase == FaultPhase::BeforeLogFsync {
+                                return block_at_fsync_boundary();
+                            }
                             return Err(io::Error::new(io::ErrorKind::Other,
                                 format!("INJECTED_ATK3_FAULT_{phase:?}")));
                         }
