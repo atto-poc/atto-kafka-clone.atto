@@ -1,8 +1,12 @@
 // EXPERIMENTAL real Atto actor partition for Kafka TCP bridge.
-// EPHEMERAL: no fsync/segments/restart recovery or auth. Only one topic/partition.
+// APPEND remains an ephemeral legacy fixture. The durable bridge uses
+// PREPARE -> host fsync -> COMMIT and RECOVER -> actor offset verification.
+// A real compile/runtime acceptance test is mandatory for this new IPC grammar.
 // Host may decode/rewrite wire record headers but MUST NOT own the log or offsets.
 // IPC: APPEND + hex batch => actor prints decimal base offset, driver prints APPENDED.
-// RESET => OK; NEXT => stored batch hex or END; STOP => exit.
+// HIGH_WATERMARK returns actor offset; SEEK_BEGIN, 17× S0/S1, SEEK_END
+// chooses a bounded read cursor; NEXT returns one batch hex or END.
+// No full-log copy is needed for Fetch or ListOffsets.
 // Actor-owned append-only Array<string> avoids unsupported Map<int,string> keys.
 // One record per Kafka batch is enforced by the trusted transport until more
 // advanced variable-length offset allocation and native Bytes are supported.
@@ -11,6 +15,16 @@ define actor KafkaPartitionActor as
   let int next_offset = 0;
   let int read_index = 0;
   let bool expecting_batch = false;
+  let string append_mode = "";
+  let string staged = "";
+  let bool staged_ready = false;
+  let bool live_started = false;
+  let bool durable_mode = false;
+  // Fixed-width 17-bit cursor commands avoid unverified string-to-int casts.
+  // 100000 logical record cap means every valid offset fits in 17 bits.
+  let bool seeking = false;
+  let int seek_target = 0;
+  let int seek_bits = 0;
 
   on_start(): void {
     self.batches = new Array<string>();
@@ -19,17 +33,124 @@ define actor KafkaPartitionActor as
 
   receive(ActorMail<string> mail): void {
     if self.expecting_batch; do
+      self.expecting_batch = false;
+      if self.append_mode == "PREPARE"; do
+        self.staged = mail.value;
+        self.staged_ready = true;
+        stdio.println(self.next_offset);
+        self.send("PREPARED");
+        return;
+      fi
+      // On restart, disk bytes are replayed only into the Atto actor. The
+      // host must verify actor-issued offsets against the physical log.
       self.batches.add(mail.value);
       // Print offset BEFORE sending APPENDED so the transport receives
       // the numeric actor-assigned offset followed by the driver ACK.
       stdio.println(self.next_offset);
       self.next_offset = self.next_offset + 1;
-      self.expecting_batch = false;
+      if self.append_mode == "RECOVER"; do
+        self.send("RECOVERED");
+      else
+        self.live_started = true;
+        self.send("APPENDED");
+      fi
+      return;
+    fi
+    if self.seeking; do
+      if mail.value == "SEEK_END"; do
+        self.seeking = false;
+        if self.seek_bits != 17 || self.seek_target > self.next_offset; do
+          self.send("ERR");
+          return;
+        fi
+        self.read_index = self.seek_target;
+        self.send("OK");
+        return;
+      fi
+      if self.seek_bits >= 17; do
+        self.seeking = false;
+        self.send("ERR");
+        return;
+      fi
+      if mail.value == "S0"; do
+        self.seek_target = self.seek_target * 2;
+      elseif mail.value == "S1"; do
+        self.seek_target = self.seek_target * 2 + 1;
+      else
+        self.seeking = false;
+        self.send("ERR");
+        return;
+      fi
+      self.seek_bits = self.seek_bits + 1;
+      self.send("OK");
+      return;
+    fi
+    if mail.value == "SEEK_BEGIN"; do
+      if self.staged_ready || self.expecting_batch; do
+        self.send("ERR");
+        return;
+      fi
+      self.seeking = true;
+      self.seek_target = 0;
+      self.seek_bits = 0;
+      self.send("OK");
+      return;
+    fi
+    if mail.value == "HIGH_WATERMARK"; do
+      stdio.println(self.next_offset);
+      self.send("OFFSET");
+      return;
+    fi
+    if mail.value == "MODE_DURABLE"; do
+      if self.live_started || self.staged_ready || self.next_offset != 0; do
+        self.send("ERR");
+        return;
+      fi
+      self.durable_mode = true;
+      self.send("OK");
+      return;
+    fi
+    if mail.value == "COMMIT"; do
+      if !self.staged_ready; do
+        self.send("ERR");
+        return;
+      fi
+      self.batches.add(self.staged);
+      self.next_offset = self.next_offset + 1;
+      self.staged = "";
+      self.staged_ready = false;
+      self.live_started = true;
       self.send("APPENDED");
       return;
     fi
-    if mail.value == "APPEND"; do
+    if mail.value == "APPEND" || mail.value == "PREPARE" || mail.value == "RECOVER"; do
+      if self.staged_ready; do
+        self.send("ERR");
+        return;
+      fi
+      if self.durable_mode; do
+        if mail.value == "APPEND"; do
+          self.send("ERR");
+          return;
+        fi
+      else
+        if mail.value == "PREPARE" || mail.value == "RECOVER"; do
+          self.send("ERR");
+          return;
+        fi
+      fi
+      if mail.value == "RECOVER"; do
+        if self.live_started; do
+          self.send("ERR");
+          return;
+        fi
+      fi
+      self.append_mode = mail.value;
       self.expecting_batch = true;
+      return;
+    fi
+    if self.staged_ready; do
+      self.send("ERR");
       return;
     fi
     if mail.value == "RESET"; do
@@ -70,16 +191,17 @@ pub async routine main(): void {
       return;
     fi
     val string op = request.unwrap();
-    if op == "APPEND"; do
+    if op == "APPEND" || op == "PREPARE" || op == "RECOVER"; do
       val Option<string> batch = stdio.stdin.read_line();
       if batch.is_none(); do
         worker.send("STOP");
         await worker.get_done();
         return;
       fi
-      worker.send("APPEND");
+      // Preserve the command: PREPARE/RECOVER must never become APPEND.
+      worker.send(op);
       worker.send(batch.unwrap());
-    elseif op == "RESET" || op == "NEXT"; do
+    elseif op == "RESET" || op == "NEXT" || op == "COMMIT" || op == "MODE_DURABLE" || op == "SEEK_BEGIN" || op == "S0" || op == "S1" || op == "SEEK_END" || op == "HIGH_WATERMARK"; do
       worker.send(op);
     else
       worker.send("STOP");

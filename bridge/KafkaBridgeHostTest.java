@@ -123,15 +123,24 @@ public final class KafkaBridgeHostTest {
         final Process process;
         final int port;
 
-        Running(String mode) throws Exception {
+        Running(String mode) throws Exception { this(mode, null); }
+
+        Running(String mode, Path durableDir) throws Exception {
             try (ServerSocket reservation = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
                 port = reservation.getLocalPort();
             }
             String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
             String cp = System.getProperty("java.class.path");
-            process = new ProcessBuilder(java, "-cp", cp, "KafkaAttoTcpBridge",
-                    Integer.toString(port), "--", java, "-cp", cp, "KafkaBridgeHostTest",
-                    "test-guest-" + mode).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            ArrayList<String> command = new ArrayList<>(List.of(
+                    java, "-cp", cp, "KafkaAttoTcpBridge", Integer.toString(port)));
+            if (durableDir != null) {
+                command.add("--durable-dir");
+                command.add(durableDir.toString());
+            }
+            command.addAll(List.of("--", java, "-cp", cp, "KafkaBridgeHostTest",
+                    "test-guest-" + mode));
+            process = new ProcessBuilder(command)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             for (int i = 0; i < 100; i++) {
                 if (!process.isAlive()) throw new AssertionError("host bridge exited before listening");
                 try (Socket ignored = connect(port)) { return; }
@@ -240,6 +249,25 @@ public final class KafkaBridgeHostTest {
                 ok(offsets.size() == 16, "concurrent requests have distinct actor offsets");
                 for (long v = 1; v <= 16; v++) ok(offsets.contains(v), "no offset gap or duplicate");
                 ok(latest(server.port) == 17, "17 actor-owned appends");
+                try (Socket seek = connect(server.port)) {
+                    KafkaWire.Cursor selected = new KafkaWire.Cursor(exchange(seek, 1, 4,
+                            222, fetch(16)));
+                    ok(selected.i32() == 0 && selected.i32() == 1,
+                            "bounded fetch throttle/topics");
+                    ok("events".equals(selected.legacyString(false, 249)),
+                            "bounded fetch topic");
+                    ok(selected.i32() == 1 && selected.i32() == 0 && selected.i16() == 0,
+                            "bounded fetch partition");
+                    ok(selected.i64() == 17 && selected.i64() == 17,
+                            "bounded fetch high watermark");
+                    ok(selected.i32() == 0, "bounded fetch aborted transactions");
+                    byte[] wire = selected.nullableBytes(KafkaWire.MAX_FRAME);
+                    ok(wire != null && KafkaWire.parseBatches(wire).size() == 1,
+                            "only requested suffix record returned");
+                    ok(ByteBuffer.wrap(wire).order(ByteOrder.BIG_ENDIAN).getLong(0) == 16,
+                            "bounded fetch honors offset 16");
+                    selected.atEnd();
+                }
             } finally {
                 pool.shutdownNow();
             }
@@ -268,16 +296,64 @@ public final class KafkaBridgeHostTest {
         }
     }
 
+    private static void durableDoubleRecovery() throws Exception {
+        Path dir = java.nio.file.Files.createTempDirectory("atto-kafka-host-disk-");
+        try {
+            try (Running first = new Running("normal", dir)) {
+                try (Socket client = connect(first.port)) {
+                    ok(ackBase(exchange(client, 0, 3, 400, produce(KafkaWireTest.validBatch(), null)))
+                            == 0L, "fsynced first actor reservation");
+                    ok(ackBase(exchange(client, 0, 3, 401, produce(KafkaWireTest.validBatch(), null)))
+                            == 1L, "fsynced second actor reservation");
+                }
+            }
+            try (Running restarted = new Running("normal", dir)) {
+                ok(latest(restarted.port) == 2, "recovery preserved actor offset");
+                try (Socket client = connect(restarted.port)) {
+                    ok(ackBase(exchange(client, 0, 3, 402,
+                            produce(KafkaWireTest.validBatch(), null))) == 2L,
+                            "restart append offset continuity");
+                }
+            }
+            try (var names = java.nio.file.Files.list(dir)) {
+                Path segment = names.filter(p -> p.toString().endsWith(".seg"))
+                        .findFirst().orElseThrow();
+                try (var ch = java.nio.channels.FileChannel.open(segment,
+                        java.nio.file.StandardOpenOption.WRITE)) {
+                    ch.write(ByteBuffer.wrap(new byte[] {42}), 21);
+                    ch.force(true);
+                }
+            }
+            try (Running shouldFail = new Running("normal", dir)) {
+                throw new AssertionError("corrupt disk must prevent listener startup");
+            } catch (AssertionError denied) {
+                ok(denied.getMessage().contains("before listening"),
+                        "corrupt disk denied listener before TCP bind");
+            }
+        } finally {
+            try (var paths = java.nio.file.Files.walk(dir)) {
+                for (Path p : paths.sorted(java.util.Comparator.reverseOrder()).toList())
+                    java.nio.file.Files.deleteIfExists(p);
+            }
+        }
+    }
+
     /** Strictly a test double; not part of the actual Atto guest or broker. */
     private static void fakeGuest(String mode) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.US_ASCII));
         PrintWriter out = new PrintWriter(System.out, true, StandardCharsets.US_ASCII);
         ArrayList<String> batches = new ArrayList<>();
         int cursor = 0;
+        String staged = null;
+        boolean durableMode = false;
+        boolean seeking = false;
+        int seekValue = 0;
+        int seekBits = 0;
         out.println("READY");
         for (String op; (op = reader.readLine()) != null;) {
             switch (op) {
                 case "APPEND" -> {
+                    if (durableMode) { out.println("ERR"); continue; }
                     String raw = reader.readLine();
                     if (raw == null || raw.length() > 2 * 64 * 1024) return;
                     try { HEX.parseHex(raw); } catch (IllegalArgumentException bad) { return; }
@@ -286,6 +362,61 @@ public final class KafkaBridgeHostTest {
                     batches.add(raw);
                     out.println(offset);
                     out.println("APPENDED");
+                }
+                case "PREPARE", "RECOVER" -> {
+                    if (!durableMode) { out.println("ERR"); continue; }
+                    String raw = reader.readLine();
+                    if (raw == null || raw.length() > 2 * 64 * 1024) return;
+                    try { HEX.parseHex(raw); } catch (IllegalArgumentException bad) { return; }
+                    if (op.equals("PREPARE")) {
+                        if (staged != null) { out.println("ERR"); continue; }
+                        staged = raw;
+                        out.println(batches.size());
+                        out.println("PREPARED");
+                    } else {
+                        if (staged != null) { out.println("ERR"); continue; }
+                        out.println(batches.size());
+                        batches.add(raw);
+                        out.println("RECOVERED");
+                    }
+                }
+                case "MODE_DURABLE" -> {
+                    if (durableMode || !batches.isEmpty() || staged != null) {
+                        out.println("ERR"); continue;
+                    }
+                    durableMode = true;
+                    out.println("OK");
+                }
+                case "COMMIT" -> {
+                    if (staged == null) { out.println("ERR"); continue; }
+                    batches.add(staged);
+                    staged = null;
+                    out.println("APPENDED");
+                }
+                case "HIGH_WATERMARK" -> {
+                    out.println(batches.size());
+                    out.println("OFFSET");
+                }
+                case "SEEK_BEGIN" -> {
+                    if (staged != null || seeking) { out.println("ERR"); continue; }
+                    seeking = true;
+                    seekValue = 0;
+                    seekBits = 0;
+                    out.println("OK");
+                }
+                case "S0", "S1" -> {
+                    if (!seeking || seekBits >= 17) { out.println("ERR"); continue; }
+                    seekValue = seekValue * 2 + (op.equals("S1") ? 1 : 0);
+                    seekBits++;
+                    out.println("OK");
+                }
+                case "SEEK_END" -> {
+                    if (!seeking || seekBits != 17 || seekValue > batches.size()) {
+                        seeking = false; out.println("ERR"); continue;
+                    }
+                    seeking = false;
+                    cursor = seekValue;
+                    out.println("OK");
                 }
                 case "RESET" -> { cursor = 0; out.println("OK"); }
                 case "NEXT" -> {
@@ -310,6 +441,7 @@ public final class KafkaBridgeHostTest {
         brokenGuest("bad-ack");
         brokenGuest("bad-hex");
         brokenGuest("missing");
+        durableDoubleRecovery();
         System.out.println("HOST_ONLY_KAFKA_BRIDGE_PASS assertions=" + checks
                 + " actor=TEST_DOUBLE ATTO_GUEST=NOT_EXECUTED");
     }

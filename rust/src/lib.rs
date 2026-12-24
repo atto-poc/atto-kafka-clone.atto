@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Independent Rust oracle for uncompressed Kafka magic-2 record batches.
-//! TEST-ONLY. No Kafka broker, disk persistence, or Atto guest implementation.
+//! TEST-ONLY; no Rust broker or Atto guest implementation.
+pub mod disk_log;
 #[derive(Debug, PartialEq, Eq)]
 pub struct BatchInfo {
     pub base_offset: i64,
