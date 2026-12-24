@@ -58,39 +58,44 @@ fn fsync_ack_survives_sigkill_and_restarts_at_actor_supplied_offset() {
     let scratch = Scratch::new();
     let mut child = Server::start(&scratch.log());
     assert_eq!(child.line(), "RECOVERED 0 0");
+    assert_eq!(child.command("ACTIVATE 1"), "ACTIVE 1");
     for offset in 0..100 {
-        assert_eq!(child.command(&format!("APPEND {offset} 0 {}", hex(offset))),
-            format!("SYNCED {offset}"));
+        assert_eq!(child.command(&format!("APPEND {offset} 1 {}", hex(offset))),
+            format!("SYNCED {offset} 1"));
     }
-    assert_eq!(child.command("WATERMARK"), "NEXT 100");
-    assert_eq!(child.command("READ 99"), format!("BATCH {}", hex(99)));
+    assert_eq!(child.command("WATERMARK 1"), "NEXT 100 1");
+    assert_eq!(child.command("READ 99 1"), format!("BATCH 1 {}", hex(99)));
     child.child.kill().unwrap(); child.child.wait().unwrap();
     drop(child);
     let mut reopened = Server::start(&scratch.log());
-    assert_eq!(reopened.line(), "RECOVERED 100 0");
-    assert_eq!(reopened.command("READ 0"), format!("BATCH {}", hex(0)));
-    assert_eq!(reopened.command("READ 100"), "END");
-    assert_eq!(reopened.command(&format!("APPEND 100 0 {}", hex(100))), "SYNCED 100");
-    assert_eq!(reopened.command("WATERMARK"), "NEXT 101");
+    assert_eq!(reopened.line(), "RECOVERED 100 1");
+    assert_eq!(reopened.command("ACTIVATE 2"), "ACTIVE 2");
+    assert_eq!(reopened.command("READ 0 2"), format!("BATCH 2 {}", hex(0)));
+    assert_eq!(reopened.command("READ 100 2"), "END 2");
+    assert_eq!(reopened.command(&format!("APPEND 100 2 {}", hex(100))), "SYNCED 100 2");
+    assert_eq!(reopened.command("WATERMARK 2"), "NEXT 101 2");
 }
 #[test]
 fn os_lock_blocks_second_process_and_releases_after_kill() {
     let scratch = Scratch::new();
     let mut owner = Server::start(&scratch.log());
     assert_eq!(owner.line(), "RECOVERED 0 0");
+    assert_eq!(owner.command("ACTIVATE 1"), "ACTIVE 1");
     let mut contender = Server::start(&scratch.log());
     assert_eq!(contender.line(), ""); // nonzero startup, no RECOVERED
     assert!(!contender.child.wait().unwrap().success());
     owner.child.kill().unwrap(); owner.child.wait().unwrap();
     let mut replacement = Server::start(&scratch.log());
-    assert_eq!(replacement.line(), "RECOVERED 0 0");
+    assert_eq!(replacement.line(), "RECOVERED 0 1");
+    assert_eq!(replacement.command("ACTIVATE 2"), "ACTIVE 2");
 }
 #[test]
 fn complete_checksum_corruption_refuses_startup() {
     let scratch = Scratch::new();
     let mut owner = Server::start(&scratch.log());
     assert_eq!(owner.line(), "RECOVERED 0 0");
-    assert_eq!(owner.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+    assert_eq!(owner.command("ACTIVATE 1"), "ACTIVE 1");
+    assert_eq!(owner.command(&format!("APPEND 0 1 {}", hex(0))), "SYNCED 0 1");
     owner.child.kill().unwrap(); owner.child.wait().unwrap();
     drop(owner);
     let entry = scratch.log().join("00000000000000000000.log");
@@ -107,7 +112,8 @@ fn a_partially_written_tail_refuses_restart_and_is_preserved() {
     let scratch = Scratch::new();
     let mut owner = Server::start(&scratch.log());
     assert_eq!(owner.line(), "RECOVERED 0 0");
-    assert_eq!(owner.command(&format!("APPEND 0 0 {}", hex(0))), "SYNCED 0");
+    assert_eq!(owner.command("ACTIVATE 1"), "ACTIVE 1");
+    assert_eq!(owner.command(&format!("APPEND 0 1 {}", hex(0))), "SYNCED 0 1");
     owner.child.kill().unwrap(); owner.child.wait().unwrap();
     drop(owner);
     let entry = scratch.log().join("00000000000000000000.log");
@@ -138,6 +144,83 @@ fn malformed_request_never_yields_synced_receipt() {
     let scratch = Scratch::new();
     let mut child = Server::start(&scratch.log());
     assert_eq!(child.line(), "RECOVERED 0 0");
-    assert_eq!(child.command("APPEND 0 0 invalidhex"), "");
+    assert_eq!(child.command("ACTIVATE 1"), "ACTIVE 1");
+    assert_eq!(child.command("APPEND 0 1 invalidhex"), "");
     assert!(!child.child.wait().unwrap().success());
+}
+
+#[test]
+fn no_physical_ops_without_supervisor_activation() {
+    let scratch = Scratch::new();
+    let mut child = Server::start(&scratch.log());
+    assert_eq!(child.line(), "RECOVERED 0 0");
+    assert_eq!(child.command(&format!("APPEND 0 0 {}", hex(0))), "");
+    assert!(!child.child.wait().unwrap().success(), "unactivated writer must fail closed");
+    let mut replacement = Server::start(&scratch.log());
+    assert_eq!(replacement.line(), "RECOVERED 0 0");
+    assert_eq!(replacement.command("ACTIVATE 2"), "");
+    assert!(!replacement.child.wait().unwrap().success(), "cannot skip epoch 1");
+    let mut valid = Server::start(&scratch.log());
+    assert_eq!(valid.line(), "RECOVERED 0 0");
+    assert_eq!(valid.command("ACTIVATE 1"), "ACTIVE 1");
+}
+
+#[test]
+fn stale_generation_rejected_after_restart_without_consuming_offset() {
+    let scratch = Scratch::new();
+    let mut old = Server::start(&scratch.log());
+    assert_eq!(old.line(), "RECOVERED 0 0");
+    assert_eq!(old.command("ACTIVATE 1"), "ACTIVE 1");
+    old.child.kill().unwrap(); old.child.wait().unwrap(); drop(old);
+
+    let mut current = Server::start(&scratch.log());
+    assert_eq!(current.line(), "RECOVERED 0 1");
+    assert_eq!(current.command("ACTIVATE 2"), "ACTIVE 2");
+    assert_eq!(current.command(&format!("APPEND 0 1 {}", hex(0))), "");
+    assert!(!current.child.wait().unwrap().success(), "stale append must not ACK");
+    drop(current);
+
+    let mut recovery = Server::start(&scratch.log());
+    assert_eq!(recovery.line(), "RECOVERED 0 2");
+    assert_eq!(recovery.command("ACTIVATE 3"), "ACTIVE 3");
+    assert_eq!(recovery.command(&format!("APPEND 0 3 {}", hex(0))), "SYNCED 0 3");
+    assert_eq!(recovery.command("WATERMARK 3"), "NEXT 1 3");
+    assert_eq!(recovery.command("READ 0 3"), format!("BATCH 3 {}", hex(0)));
+}
+
+#[test]
+fn no_stale_fetch_or_watermark_after_activation() {
+    let scratch = Scratch::new();
+    let mut owner = Server::start(&scratch.log());
+    assert_eq!(owner.line(), "RECOVERED 0 0");
+    assert_eq!(owner.command("ACTIVATE 1"), "ACTIVE 1");
+    assert_eq!(owner.command("WATERMARK 0"), "");
+    assert!(!owner.child.wait().unwrap().success());
+    let mut next = Server::start(&scratch.log());
+    assert_eq!(next.line(), "RECOVERED 0 1");
+    assert_eq!(next.command("ACTIVATE 2"), "ACTIVE 2");
+    assert_eq!(next.command("READ 0 1"), "");
+    assert!(!next.child.wait().unwrap().success());
+}
+
+#[test]
+fn torn_or_corrupt_supervisor_epoch_journal_fails_closed() {
+    for corrupt in [false, true] {
+        let scratch = Scratch::new();
+        let mut owner = Server::start(&scratch.log());
+        assert_eq!(owner.line(), "RECOVERED 0 0");
+        assert_eq!(owner.command("ACTIVATE 1"), "ACTIVE 1");
+        owner.child.kill().unwrap(); owner.child.wait().unwrap();
+        drop(owner);
+        let journal = scratch.0.join("partition.writer.lock");
+        let mut bytes = fs::read(&journal).unwrap();
+        assert_eq!(bytes.len(), 16);
+        if corrupt { bytes[12] ^= 0x3f; }
+        else { bytes.extend_from_slice(b"X"); }
+        fs::write(&journal, &bytes).unwrap();
+        let mut rejected = Server::start(&scratch.log());
+        assert_eq!(rejected.line(), "", "journal damage must deny RECOVERED");
+        assert!(!rejected.child.wait().unwrap().success());
+        assert_eq!(fs::read(journal).unwrap(), bytes, "no silent epoch journal repair");
+    }
 }

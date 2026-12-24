@@ -209,3 +209,25 @@ fn symlinks_are_not_valid_partition_directories_or_segments() {
     symlink(temp.0.join("missing"), root.join("00000000000000000000.log")).unwrap();
     assert!(Log::open(&root, cfg()).is_err());
 }
+
+#[test]
+fn production_activation_bound_log_rejects_stale_or_future_epochs() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut first = Log::open(&root, cfg()).unwrap();
+    assert!(first.activate_epoch(0).is_err());
+    first.activate_epoch(1).unwrap();
+    assert!(first.activate_epoch(2).is_err(), "cannot rebind live writer");
+    assert!(first.append(0, 0, &batch(0), Ack::Fsync).is_err(), "old generation rejected");
+    assert!(first.append(0, 2, &batch(0), Ack::Fsync).is_err(), "future generation rejected");
+    assert_eq!(first.append(0, 1, &batch(0), Ack::Fsync).unwrap().epoch, 1);
+    drop(first);
+    let mut second = Log::open(&root, cfg()).unwrap();
+    assert_eq!(second.epoch(), 1, "old epoch from durable record recovered");
+    assert!(second.activate_epoch(1).is_err(), "cannot re-activate stale epoch");
+    second.activate_epoch(2).unwrap();
+    assert!(second.append(1, 1, &batch(1), Ack::Fsync).is_err());
+    assert_eq!(second.append(1, 2, &batch(1), Ack::Fsync).unwrap().epoch, 2);
+    assert_eq!(second.next_offset(), 2);
+    println!("ATK3_GENERATION_FENCED_LOG=EXECUTED_PASS");
+}

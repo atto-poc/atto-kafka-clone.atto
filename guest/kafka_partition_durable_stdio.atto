@@ -4,10 +4,12 @@
 // The actor is the sole next-offset allocator and ACK authority.
 // Native Rust helper performs only offset-labelled disk operations and fsync.
 //
-// Startup: BOOTSTRAP; host verifies/reconstructs native WAL, then RESTORE_*
-// tokens, SEAL -> SEALED + READY. Host must not bind TCP before READY.
+// Startup: BOOTSTRAP; trusted supervisor EPOCH_BIND + opaque epoch token,
+// then RESTORE_* tokens, SEAL -> SEALED + READY. The actor owns sealed
+// generation state and rejects stale COMMIT tokens. No TCP before READY.
 // APPEND + opaque hex -> actor prints candidate offset + PREPARED.
-// Host performs fsync with that actor offset, THEN sends COMMIT to actor.
+// Host performs fsync with that actor offset and exact bound generation,
+// THEN sends COMMIT and the same generation token to the Atto actor.
 // Only actor COMMIT emits APPENDED. Errors/timeout must kill and fence guest.
 // WATERMARK -> actor prints committed next_offset followed by WATERMARK.
 // There is no in-memory record array or host-supplied Kafka ACK.
@@ -16,6 +18,10 @@ define actor KafkaDurablePartitionActor as
   let bool restoring = true;
   let bool expecting_batch = false;
   let bool append_pending = false;
+  let string generation = "";
+  let bool expecting_epoch_token = false;
+  let bool epoch_bound = false;
+  let bool expecting_commit_token = false;
 
   on_start(): void {
     return;
@@ -23,6 +29,29 @@ define actor KafkaDurablePartitionActor as
 
   receive(ActorMail<string> mail): void {
     if self.restoring; do
+      if self.expecting_epoch_token; do
+        self.expecting_epoch_token = false;
+        if self.epoch_bound || mail.value == ""; do
+          self.send("ERR");
+          return;
+        fi
+        self.generation = mail.value;
+        self.epoch_bound = true;
+        self.send("EPOCH_BOUND");
+        return;
+      fi
+      if mail.value == "EPOCH_BIND"; do
+        if self.epoch_bound; do
+          self.send("ERR");
+          return;
+        fi
+        self.expecting_epoch_token = true;
+        return;
+      fi
+      if !self.epoch_bound; do
+        self.send("ERR");
+        return;
+      fi
       if mail.value == "RESTORE_1000"; do
         self.next_offset = self.next_offset + 1000;
         self.send("RESTORED");
@@ -57,6 +86,7 @@ define actor KafkaDurablePartitionActor as
       // PREPARED does not increment the committed offset.
       // The trusted host sees the actor-issued candidate BEFORE fsync.
       stdio.println(self.next_offset);
+      stdio.println(self.generation);
       self.send("PREPARED");
       return;
     fi
@@ -68,15 +98,24 @@ define actor KafkaDurablePartitionActor as
       self.expecting_batch = true;
       return;
     fi
+    if self.expecting_commit_token; do
+      self.expecting_commit_token = false;
+      if !self.append_pending || mail.value != self.generation; do
+        // Rejected stale supervisor: the actor stays uncommitted.
+        self.send("ERR");
+        return;
+      fi
+      self.next_offset = self.next_offset + 1;
+      self.append_pending = false;
+      self.send("APPENDED");
+      return;
+    fi
     if mail.value == "COMMIT"; do
       if !self.append_pending; do
         self.send("ERR");
         return;
       fi
-      // Only called after the native primitive confirmed fsync.
-      self.next_offset = self.next_offset + 1;
-      self.append_pending = false;
-      self.send("APPENDED");
+      self.expecting_commit_token = true;
       return;
     fi
     if mail.value == "WATERMARK"; do
@@ -115,9 +154,18 @@ pub async routine main(): void {
       fi
       worker.send("APPEND");
       worker.send(batch.unwrap());
+    elseif op == "EPOCH_BIND" || op == "COMMIT"; do
+      val Option<string> token = stdio.stdin.read_line();
+      if token.is_none(); do
+        worker.send("STOP");
+        await worker.get_done();
+        return;
+      fi
+      worker.send(op);
+      worker.send(token.unwrap());
     elseif op == "RESTORE_1000" || op == "RESTORE_100" ||
       op == "RESTORE_10" || op == "RESTORE_1" || op == "SEAL" ||
-      op == "COMMIT" || op == "WATERMARK"; do
+      op == "WATERMARK"; do
       worker.send(op);
     else
       worker.send("STOP");

@@ -56,7 +56,10 @@ fn real_disk_process_never_reports_synced_after_any_injected_failure() {
         let mut out = BufReader::new(writer.stdout.take().unwrap());
         assert_eq!(read(&mut out), "RECOVERED 0 0");
         let mut input = writer.stdin.take().unwrap();
-        writeln!(input, "APPEND 0 0 {}", record_hex(0)).unwrap();
+        writeln!(input, "ACTIVATE 1").unwrap();
+        input.flush().unwrap();
+        assert_eq!(read(&mut out), "ACTIVE 1");
+        writeln!(input, "APPEND 0 1 {}", record_hex(0)).unwrap();
         input.flush().unwrap();
         assert_eq!(read(&mut out), "", "fault {phase}: no false SYNCED receipt");
         assert!(!writer.wait().unwrap().success(), "{phase}: must exit nonzero");
@@ -75,11 +78,14 @@ fn real_disk_process_never_reports_synced_after_any_injected_failure() {
             "BEFORE_ROTATE" | "AFTER_ROTATE" | "BEFORE_WRITE" => 0,
             _ => 1,
         };
-        assert_eq!(read(&mut replay), format!("RECOVERED {recovered} 0"));
+        assert_eq!(read(&mut replay), format!("RECOVERED {recovered} 1"));
         let mut stdin = reopened.stdin.take().unwrap();
-        writeln!(stdin, "WATERMARK").unwrap();
+        writeln!(stdin, "ACTIVATE 2").unwrap();
         stdin.flush().unwrap();
-        assert_eq!(read(&mut replay), format!("NEXT {recovered}"));
+        assert_eq!(read(&mut replay), "ACTIVE 2");
+        writeln!(stdin, "WATERMARK 2").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(read(&mut replay), format!("NEXT {recovered} 2"));
         drop(stdin);
         assert!(reopened.wait().unwrap().success());
         println!("ATK3_OS_PROCESS_FAULT=PASS phase={phase} replay={recovered}");

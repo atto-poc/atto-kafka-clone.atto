@@ -44,7 +44,7 @@ pub enum Ack { Write, Fsync }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaultPhase {
     BeforeRotate, AfterRotate, BeforeWrite, AfterHeaderWrite,
-    AfterPayloadWrite, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
+    AfterPayloadWrite, BeforeLogFsync, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -75,7 +75,7 @@ struct Segment { base: u64, end: u64, bytes: u64, positions: Vec<u64> }
 #[derive(Debug)]
 pub struct Log {
     root: PathBuf, config: Config, segments: Vec<Segment>,
-    next: u64, epoch: u64, bytes: u64, poisoned: bool,
+    next: u64, epoch: u64, active_epoch: Option<u64>, bytes: u64, poisoned: bool,
 }
 impl Log {
     pub fn open(path: impl AsRef<Path>, config: Config) -> io::Result<Self> {
@@ -106,7 +106,7 @@ impl Log {
         if bases.len() > config.max_segments { return Err(bad("too many segments")); }
         if bases.first().is_some_and(|v| *v != 0) { return Err(bad("partition begins at wrong offset")); }
         let mut log = Self { root, config, segments: Vec::new(),
-            next: 0, epoch: 0, bytes: 0, poisoned: false };
+            next: 0, epoch: 0, active_epoch: None, bytes: 0, poisoned: false };
         for (i, &base) in bases.iter().enumerate() {
             if base != log.next { return Err(bad("segment offset gap or overlap")); }
             log.recover_segment(base, i + 1 == bases.len())?;
@@ -186,7 +186,20 @@ impl Log {
     }
     pub fn next_offset(&self) -> u64 { self.next }
     pub fn segment_count(&self) -> usize { self.segments.len() }
+    /// Disk primitive calls this only after supervisor ACTIVATE and a
+    /// durable journal write while holding the exclusive process lease.
+    /// The physical log is not the actor: it checks a generation but never
+    /// allocates an actor offset or decides to acknowledge Kafka Produce.
+    pub fn activate_epoch(&mut self, epoch: u64) -> io::Result<()> {
+        if self.active_epoch.is_some() || epoch == 0 || epoch <= self.epoch
+            || epoch > 2_147_483_647 {
+            return Err(fence("stale or already activated supervisor epoch"));
+        }
+        self.active_epoch = Some(epoch);
+        Ok(())
+    }
     pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn active_epoch(&self) -> Option<u64> { self.active_epoch }
     pub fn append(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack) -> io::Result<Receipt> {
         self.append_inner(offset, epoch, batch, ack, |_| Ok(()))
     }
@@ -204,6 +217,9 @@ impl Log {
                        ack: Ack, mut hook: F) -> io::Result<Receipt>
     where F: FnMut(FaultPhase) -> io::Result<()> {
         if self.poisoned { return Err(fence("poisoned; restart and recover")); }
+        if self.active_epoch.is_some_and(|active| epoch != active) {
+            return Err(fence("stale actor generation: epoch differs from activation"));
+        }
         if offset != self.next || offset > i64::MAX as u64 || epoch < self.epoch {
             return Err(bad("stale, duplicate or gapped actor offset/epoch"));
         }
@@ -239,7 +255,13 @@ impl Log {
             hook(FaultPhase::AfterHeaderWrite)?;
             file.write_all(batch)?;
             hook(FaultPhase::AfterPayloadWrite)?;
-            if ack == Ack::Fsync { file.sync_data()?; }
+            if ack == Ack::Fsync {
+                // Test-only hook normally no-op. It allows a controlled
+                // cancellation barrier at the actual pre-fsync syscall
+                // boundary without modifying the production syscall path.
+                hook(FaultPhase::BeforeLogFsync)?;
+                file.sync_data()?;
+            }
             hook(FaultPhase::AfterLogFsync)?;
             let mut index = OpenOptions::new().append(true).open(idxpath)?;
             if index.metadata()?.len() != (seg.end - seg.base) * 16 {

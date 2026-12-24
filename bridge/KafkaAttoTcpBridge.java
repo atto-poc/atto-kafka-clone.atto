@@ -61,16 +61,24 @@ public final class KafkaAttoTcpBridge {
         private final BufferedWriter out;
         private final AtomicBoolean closed = new AtomicBoolean();
         private long next;
+        private long epoch;
         Disk(String binary, String directory) throws IOException {
             this(binary, directory, null);
         }
         // Only a test-only binary compiled with Cargo feature fault-injection
         // recognizes this environment variable. Production binary ignores it.
         Disk(String binary, String directory, String testFault) throws IOException {
+            this(binary, directory, testFault, null);
+        }
+        // Only package-private tests may provide an fsync-gate directory;
+        // production bridge main never calls this constructor.
+        Disk(String binary, String directory, String testFault, String testGateDir)
+                throws IOException {
             if (binary.isBlank() || directory.isBlank()) throw new IOException("missing durable storage path");
             ProcessBuilder builder = new ProcessBuilder(binary, "--data-dir", directory)
                     .redirectError(ProcessBuilder.Redirect.INHERIT);
             if (testFault != null) builder.environment().put("ATTO_KAFKA_TEST_FAULT", testFault);
+            if (testGateDir != null) builder.environment().put("ATTO_KAFKA_TEST_GATE_DIR", testGateDir);
             process = builder.start();
             in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.US_ASCII));
             out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.US_ASCII));
@@ -80,8 +88,16 @@ public final class KafkaAttoTcpBridge {
                     throw new IOException("invalid Rust recovery receipt");
                 String[] parts = greeting.split(" ");
                 next = Long.parseLong(parts[1]);
-                if (next > 100_000 || Long.parseLong(parts[2]) != 0)
+                long previousEpoch = Long.parseLong(parts[2]);
+                if (next > 100_000 || previousEpoch < 0 || previousEpoch >= Integer.MAX_VALUE)
                     throw new IOException("recovered offset or epoch unsupported");
+                // This bridge is the trusted supervisor. Epoch must be strictly
+                // increasing, and Rust persists it under the OS writer lock
+                // BEFORE authorizing any append/commit receipt.
+                epoch = previousEpoch + 1;
+                write("ACTIVATE " + epoch);
+                if (!("ACTIVE " + epoch).equals(line()))
+                    throw new IOException("Rust storage did not durably activate supervisor epoch");
                 if (!process.isAlive()) throw new IOException("Rust disk primitive exited");
             } catch (Exception error) {
                 close(); throw new IOException("durable storage bootstrap rejected", error);
@@ -104,6 +120,7 @@ public final class KafkaAttoTcpBridge {
             out.write(value); out.write('\n'); out.flush();
         }
         synchronized long next() { return next; }
+        synchronized long epoch() { return epoch; }
         synchronized void append(long offset, byte[] input) throws IOException {
             if (closed.get() || !process.isAlive() || next != offset)
                 throw new IOException("stale actor-issued append offset");
@@ -111,9 +128,9 @@ public final class KafkaAttoTcpBridge {
             // Kafka magic-2 CRC excludes baseOffset; the actor supplied it.
             ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN).putLong(0, offset);
             try {
-                write("APPEND " + offset + " 0 " + HEX.formatHex(batch));
-                if (!("SYNCED " + offset).equals(line()))
-                    throw new IOException("missing exact Rust fsync receipt");
+                write("APPEND " + offset + " " + epoch + " " + HEX.formatHex(batch));
+                if (!("SYNCED " + offset + " " + epoch).equals(line()))
+                    throw new IOException("missing exact Rust fsync+epoch receipt");
                 next++;
             } catch (IOException error) { close(); throw error; }
         }
@@ -121,15 +138,16 @@ public final class KafkaAttoTcpBridge {
             if (closed.get() || !process.isAlive() || offset < 0 || offset > next)
                 throw new IOException("invalid durable disk read");
             try {
-                write("READ " + offset);
+                write("READ " + offset + " " + epoch);
                 String response = line();
-                if ("END".equals(response)) {
+                if (("END " + epoch).equals(response)) {
                     if (offset != next) throw new IOException("missing committed record");
                     return null;
                 }
-                if (!response.startsWith("BATCH ")) throw new IOException("invalid disk batch");
+                String prefix = "BATCH " + epoch + " ";
+                if (!response.startsWith(prefix)) throw new IOException("invalid disk batch epoch");
                 byte[] batch;
-                try { batch = HEX.parseHex(response.substring(6)); }
+                try { batch = HEX.parseHex(response.substring(prefix.length())); }
                 catch (IllegalArgumentException e) { throw new IOException("bad disk hex", e); }
                 List<KafkaWire.Batch> check = KafkaWire.parseBatches(batch);
                 if (check.size() != 1 || check.get(0).baseOffset() != offset
@@ -142,14 +160,19 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             process.destroyForcibly();
+            // Concurrent disk.append may be blocked on the same reader monitor.
+            // Wait for actual child termination BEFORE closing either pipe.
+            // If the kernel process is unkillable, its OS writer lease remains
+            // held and the next supervisor must refuse activation.
+            boolean stopped = false;
+            try { stopped = process.waitFor(5, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            if (!stopped) {
+                System.err.println("ATK3_DISK_PROCESS_UNQUIESCED=YES; writer lease remains held");
+                return;
+            }
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
-            try {
-                if (!process.waitFor(5, TimeUnit.SECONDS))
-                    System.err.println("ATK3_DISK_PROCESS_UNQUIESCED=YES; writer lease not released");
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 
@@ -208,6 +231,13 @@ public final class KafkaAttoTcpBridge {
                     String hello = line();
                     if (disk == null) return hello;
                     if (!"BOOTSTRAP".equals(hello)) throw new IOException("actor bootstrap missing");
+                    // Bind actor-owned private generation state before any
+                    // recovery or producer ingress; actor never parses host
+                    // offsets and cannot update generation after SEAL.
+                    write("EPOCH_BIND");
+                    write(Long.toString(disk.epoch()));
+                    if (!"EPOCH_BOUND".equals(line()))
+                        throw new IOException("Atto actor refused activation epoch");
                     long remaining = disk.next();
                     for (long unit : new long[]{1000, 100, 10, 1}) {
                         while (remaining >= unit) {
@@ -276,6 +306,7 @@ public final class KafkaAttoTcpBridge {
                 write("APPEND");
                 write(HEX.formatHex(batch));
                 String offsetLine = line();
+                String actorEpoch = disk == null ? null : line();
                 String ack = line();
                 if (!offsetLine.matches("(0|[1-9][0-9]{0,17})"))
                     throw new IOException("invalid Atto candidate offset");
@@ -287,11 +318,14 @@ public final class KafkaAttoTcpBridge {
                 if (disk == null) {
                     if (!"APPENDED".equals(ack)) throw new IOException("bad ephemeral ACK");
                 } else {
-                    if (!"PREPARED".equals(ack)) throw new IOException("durable actor PREPARED missing");
+                    if (!"PREPARED".equals(ack)
+                            || !Long.toString(disk.epoch()).equals(actorEpoch))
+                        throw new IOException("durable actor PREPARED epoch mismatch");
                     faultHook.at(GuestFault.AfterPrepare);
                     disk.append(offset, batch); // Rust fsync must precede actor COMMIT
                     faultHook.at(GuestFault.BeforeCommit);
                     write("COMMIT");
+                    write(Long.toString(disk.epoch()));
                     if (!"APPENDED".equals(line()))
                         throw new IOException("Atto actor did not commit after durable fsync");
                     faultHook.at(GuestFault.AfterCommit);
@@ -379,10 +413,19 @@ public final class KafkaAttoTcpBridge {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             ordered.shutdownNow();
+            // Fence actor authority before quiescing its physical worker.
+            // Do not close buffered readers while async IPC may still be active.
             process.destroyForcibly();
+            if (disk != null) disk.close();
+            boolean stopped = false;
+            try { stopped = process.waitFor(5, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            if (!stopped) {
+                System.err.println("ATK3_ACTOR_PROCESS_UNQUIESCED=YES");
+                return;
+            }
             try { in.close(); } catch (IOException ignored) { }
             try { out.close(); } catch (IOException ignored) { }
-            if (disk != null) disk.close();
         }
     }
 
