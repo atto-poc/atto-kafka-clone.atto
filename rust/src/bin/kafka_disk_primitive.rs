@@ -4,6 +4,8 @@
 //! Protocol: RECOVERED next epoch; FENCE session -> FENCED session;
 //! APPEND session offset epoch hex -> SYNCED session offset;
 //! READ session offset -> BATCH session hex | END; QUIT session -> BYE.
+//! READ_RANGE_BIN token from count budget -> RANGE_BIN token count LF,
+//! followed by count (4-byte BE length + exact raw bytes) and END_RANGE_BIN LF.
 //! Session is a per-activation 128-bit token supplied by the trusted
 //! supervisor. The OS writer lock remains the process-level exclusion gate.
 //! An OS writer lease is held until process death. Caller MUST be sole trusted
@@ -186,7 +188,11 @@ fn run() -> io::Result<()> {
             // A single bounded, activation-fenced read replaces up to 128
             // individual process IPC flushes. All records are CRC-validated
             // by Log::read_from before even the header is emitted.
-            ["READ_RANGE", token, offset, records, budget] => {
+            // Both read modes share the same strict activation, CRC, offset,
+            // count and byte-budget checks. The binary mode removes 2x hex
+            // expansion and per-byte ASCII decoding from the Fetch fast path.
+            // Output is buffered and only begins after every batch validates.
+            ["READ_RANGE" | "READ_RANGE_BIN", token, offset, records, budget] => {
                 if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {
                     return Err(invalid("stale activation READ_RANGE"));
                 }
@@ -197,11 +203,22 @@ fn run() -> io::Result<()> {
                     return Err(invalid("range quota exceeded"));
                 }
                 let batches = log.read_from(offset, records, budget)?;
-                writeln!(output, "RANGE {token} {}", batches.len())?;
-                for batch in batches {
-                    writeln!(output, "BATCH {token} {}", encode(&batch))?;
+                if pieces[0] == "READ_RANGE_BIN" {
+                    writeln!(output, "RANGE_BIN {token} {}", batches.len())?;
+                    for batch in batches {
+                        let length = u32::try_from(batch.len())
+                            .map_err(|_| invalid("binary range length overflow"))?;
+                        output.write_all(&length.to_be_bytes())?;
+                        output.write_all(&batch)?;
+                    }
+                    writeln!(output, "END_RANGE_BIN {token}")?;
+                } else {
+                    writeln!(output, "RANGE {token} {}", batches.len())?;
+                    for batch in batches {
+                        writeln!(output, "BATCH {token} {}", encode(&batch))?;
+                    }
+                    writeln!(output, "END_RANGE {token}")?;
                 }
-                writeln!(output, "END_RANGE {token}")?;
             }
             ["WATERMARK", token] => {
                 if session.as_ref().map(|(bound, _)| bound.as_str()) != Some(*token) {

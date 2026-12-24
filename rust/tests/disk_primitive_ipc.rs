@@ -1,7 +1,7 @@
 //! End-to-end HOST-ONLY test of the Rust disk primitive and OS writer lease.
 //! Uses real child processes, pipe EOF, forced termination and real files.
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,6 +85,38 @@ impl Server {
         }
         assert_eq!(self.line(), format!("END_RANGE {}", self.token));
         batches
+    }
+    fn read_range_binary(&mut self, from: u64, count: usize, budget: usize) -> Vec<String> {
+        writeln!(self.input, "READ_RANGE_BIN {} {from} {count} {budget}", self.token).unwrap();
+        self.input.flush().unwrap();
+        let head = self.line();
+        let actual: usize = head.strip_prefix(&format!("RANGE_BIN {} ", self.token))
+            .expect("fenced binary header").parse().unwrap();
+        assert!(actual <= count);
+        let mut result = Vec::new();
+        let mut used = 0usize;
+        for _ in 0..actual {
+            let mut prefix = [0u8; 4];
+            self.output.read_exact(&mut prefix).unwrap();
+            let n = u32::from_be_bytes(prefix) as usize;
+            assert!((61..=65536).contains(&n));
+            used += n;
+            assert!(used <= budget);
+            let mut payload = vec![0u8; n];
+            self.output.read_exact(&mut payload).unwrap();
+            // Same fixed-table hex reconstruction as the production Rust
+            // test oracle. Do not use format! per byte: that benchmarks the
+            // test harness's formatting allocations, not IPC throughput.
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(2 * n);
+            for byte in payload {
+                hex.push(DIGITS[(byte >> 4) as usize] as char);
+                hex.push(DIGITS[(byte & 15) as usize] as char);
+            }
+            result.push(hex);
+        }
+        assert_eq!(self.line(), format!("END_RANGE_BIN {}", self.token));
+        result
     }
     fn command(&mut self, text: &str) -> String {
         let transformed = if let Some(rest) = text.strip_prefix("APPEND ") {
@@ -423,16 +455,22 @@ fn fenced_range_matches_individual_records_and_budget_across_restart() {
     let one_size = hex(0).len() / 2;
     let expected: Vec<String> = (0..8).map(hex).collect();
     assert_eq!(server.read_range(0, 8, one_size * 8), expected);
+    assert_eq!(server.read_range_binary(0, 8, one_size * 8), expected);
     assert_eq!(server.read_range(2, 3, one_size * 3), expected[2..5]);
+    assert_eq!(server.read_range_binary(2, 3, one_size * 3), expected[2..5]);
     assert_eq!(server.read_range(2, 8, one_size * 2), expected[2..4]);
+    assert_eq!(server.read_range_binary(2, 8, one_size * 2), expected[2..4]);
     assert!(server.read_range(0, 8, one_size - 1).is_empty());
+    assert!(server.read_range_binary(0, 8, one_size - 1).is_empty());
     assert!(server.read_range(8, 8, one_size * 8).is_empty());
+    assert!(server.read_range_binary(8, 8, one_size * 8).is_empty());
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     drop(server);
     let mut resumed = Server::start(&scratch.log());
     assert_eq!(resumed.line(), "RECOVERED 8 1");
     assert_eq!(resumed.read_range(0, 8, one_size * 8), expected);
+    assert_eq!(resumed.read_range_binary(0, 8, one_size * 8), expected);
 }
 
 #[test]
@@ -449,6 +487,22 @@ fn stale_or_oversized_range_is_rejected_before_records_escape() {
     assert_eq!(fresh.line(), "RECOVERED 0 0");
     assert_eq!(fresh.raw_command(
         "READ_RANGE ffffffffffffffffffffffffffffffff 0 1 65536"), "");
+    assert!(!fresh.child.wait().unwrap().success());
+}
+
+#[test]
+fn stale_or_oversized_binary_range_fails_closed() {
+    let scratch = Scratch::new();
+    let mut server = Server::start(&scratch.log());
+    assert_eq!(server.line(), "RECOVERED 0 0");
+    assert_eq!(server.raw_command(&format!(
+        "READ_RANGE_BIN {} 0 129 65536", server.token)), "");
+    assert!(!server.child.wait().unwrap().success());
+    drop(server);
+    let mut fresh = Server::start(&scratch.log());
+    assert_eq!(fresh.line(), "RECOVERED 0 0");
+    assert_eq!(fresh.raw_command(
+        "READ_RANGE_BIN ffffffffffffffffffffffffffffffff 0 1 65536"), "");
     assert!(!fresh.child.wait().unwrap().success());
 }
 
@@ -480,7 +534,15 @@ fn benchmark_single_record_vs_fenced_range_fetch() {
         assert_eq!(server.read_range(0, RECORDS as usize, budget), expected);
     }
     let ranged = start_range.elapsed();
+    let start_binary = Instant::now();
+    for _ in 0..REPEATS {
+        assert_eq!(server.read_range_binary(0, RECORDS as usize, budget), expected);
+    }
+    let binary = start_binary.elapsed();
     println!("HOST_ONLY_KAFKA_FETCH_IPC_BENCH records={RECORDS} repeats={REPEATS} single_read_ms={:.3} range_read_ms={:.3} speed_ratio={:.2} atto_guest=NOT_EXECUTED durability=PREPOPULATED",
         individual.as_secs_f64() * 1000.0, ranged.as_secs_f64() * 1000.0,
         individual.as_secs_f64() / ranged.as_secs_f64());
+    println!("HOST_ONLY_KAFKA_FETCH_BYTES_BENCH records={RECORDS} repeats={REPEATS} hex_range_ms={:.3} binary_range_ms={:.3} speed_ratio={:.2} atto_guest=NOT_EXECUTED durability=PREPOPULATED",
+        ranged.as_secs_f64() * 1000.0, binary.as_secs_f64() * 1000.0,
+        ranged.as_secs_f64() / binary.as_secs_f64());
 }
