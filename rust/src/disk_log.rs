@@ -37,6 +37,23 @@ pub fn scan_segment(bytes: &[u8], first_offset: u64) -> Result<u64, &'static str
     Ok(expected)
 }
 
+/// Independent oracle across segment boundaries; segment start offsets
+/// are inputs from the directory listing, NOT inferred from Kafka payloads.
+/// Initial empty segment is valid only for a newly created empty log.
+/// Any later empty/torn segment or filename/offset discontinuity fails closed.
+pub fn scan_segments(segments: &[(u64, &[u8])]) -> Result<u64, &'static str> {
+    if segments.is_empty() { return Ok(0); }
+    let mut expected = 0;
+    for (index, (start, payload)) in segments.iter().enumerate() {
+        if *start != expected { return Err("segment offset gap/duplicate"); }
+        if payload.is_empty() && !(index == 0 && segments.len() == 1) {
+            return Err("empty durable segment");
+        }
+        expected = scan_segment(payload, expected)?;
+    }
+    Ok(expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,4 +115,55 @@ mod tests {
             assert!(scan_segment(&candidate, 0).is_err(), "mutation at {}", at);
         }
     }
+    #[test]
+    fn fsync_commit_boundaries_independent_bytes_oracle() {
+        // Synthetic cut points correspond to the Java injected phase names.
+        // A valid complete file is NOT proof of power-loss durable fsync.
+        let full = entry(0, &golden());
+        let empty = vec![(0, &[][..])];
+        assert_eq!(scan_segments(&empty), Ok(0)); // AFTER_PREPARE, BEFORE_WRITE
+        for cut in 1..full.len() {
+            let prefix = &full[..cut];
+            assert!(scan_segments(&[(0, prefix)]).is_err(),
+                    "header/payload cut {cut} must fail closed");
+        }
+        for phase in ["AFTER_PAYLOAD_WRITE", "AFTER_FSYNC",
+                      "BEFORE_COMMIT", "AFTER_COMMIT"] {
+            assert_eq!(scan_segments(&[(0, &full)]), Ok(1), "{phase}");
+        }
+        // Corruption after a successful write is never classified as empty.
+        let mut damaged = full.clone();
+        damaged[20] ^= 0xff;
+        assert!(scan_segments(&[(0, &damaged)]).is_err());
+    }
+
+    #[test]
+    fn segment_rotation_recovery_duplicate_and_gap_refused() {
+        let first = entry(0, &golden());
+        let second = entry(1, &golden());
+        assert_eq!(scan_segments(&[(0, &first), (1, &second)]), Ok(2));
+        assert_eq!(scan_segments(&[(0, &first), (2, &second)]),
+                   Err("segment offset gap/duplicate"));
+        assert_eq!(scan_segments(&[(0, &first), (0, &second)]),
+                   Err("segment offset gap/duplicate"));
+        assert_eq!(scan_segments(&[(0, &first), (1, &[])]),
+                   Err("empty durable segment"));
+        for cut in 1..second.len() {
+            assert!(scan_segments(&[(0, &first), (1, &second[..cut])]).is_err());
+        }
+        let mut duplicated = second.clone();
+        duplicated[4..12].copy_from_slice(&0u64.to_be_bytes());
+        assert!(scan_segments(&[(0, &first), (1, &duplicated)]).is_err());
+    }
+
+    #[test]
+    fn offset_mutation_with_valid_disk_crc_rejected() {
+        let mut record = entry(0, &golden());
+        record[4..12].copy_from_slice(&9u64.to_be_bytes());
+        let mut crc_input = record[4..16].to_vec();
+        crc_input.extend_from_slice(&record[20..]);
+        record[16..20].copy_from_slice(&crc32c(&crc_input).to_be_bytes());
+        assert_eq!(scan_segment(&record, 0), Err("offset gap/duplicate"));
+    }
+
 }
