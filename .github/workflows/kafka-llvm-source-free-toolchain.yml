@@ -1,0 +1,87 @@
+name: Kafka LLVM native toolchain admission (SOURCE FREE; NOT ATTO GUEST)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/kafka-llvm-source-free-toolchain.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  synthetic-llvm-toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Toolchain inventory (no source checkout and no secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in clang clang++ gcc cmake ninja; do
+            command -v "$tool" >/dev/null
+          done
+          clang --version | sed -n '1p'
+          cmake --version | sed -n '1p'
+          echo "RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "PRIVATE_LLVM_SOURCE=NEVER_ACCESSED"
+          echo "ATTO_COMPILER_EXECUTED=NO"
+      - name: Install system LLVM C++ development headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends llvm-dev
+          llvm-config --version
+          test "$(llvm-config --version | cut -d. -f1)" -ge 14
+      - name: Compile and execute synthetic LLVM IR at O0 and O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llvm-synthetic"
+          mkdir -p "$root"
+          printf '%s\n' \
+            'define i32 @main() {' \
+            'entry:' \
+            '  ret i32 42' \
+            '}' > "$root/smoke.ll"
+          for opt in O0 O2; do
+            clang "-$opt" -Werror -Wno-override-module -x ir \
+              "$root/smoke.ll" -o "$root/smoke-$opt"
+            set +e
+            "$root/smoke-$opt" > "$root/$opt.stdout" 2> "$root/$opt.stderr"
+            status=$?
+            set -e
+            test "$status" -eq 42
+            test ! -s "$root/$opt.stdout"
+            test ! -s "$root/$opt.stderr"
+            echo "SYNTHETIC_LLVM_NATIVE_$opt=PASS exit=42"
+          done
+      - name: Compile and link LLVM C++ frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llvm-synthetic"
+          cat > "$root/parse.cpp" <<'CPP'
+          #include "llvm/AsmParser/Parser.h"
+          #include "llvm/IR/LLVMContext.h"
+          #include "llvm/IR/Verifier.h"
+          #include "llvm/Support/SourceMgr.h"
+          #include "llvm/Support/raw_ostream.h"
+          int main() {
+            llvm::LLVMContext context;
+            llvm::SMDiagnostic diagnostic;
+            auto module = llvm::parseAssemblyString(
+                "define i32 @main() { ret i32 42 }", diagnostic, context);
+            return module && !llvm::verifyModule(*module, &llvm::errs()) ? 0 : 1;
+          }
+          CPP
+          # llvm-config supplies the exact include/library path for installed LLVM.
+          # This test has no private compiler source or repository checkout.
+          clang++ "$root/parse.cpp" -o "$root/parse" \
+            $(llvm-config --cxxflags --ldflags --libs core asmparser support --system-libs)
+          "$root/parse"
+          echo "SYNTHETIC_LLVM_CPP_API=PASS"
+      - name: Evidence boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "KAFKA_LLVM_TOOLCHAIN_SOURCE_FREE=EXECUTED_PASS"
+          echo "KAFKA_LLVM_ACTOR_GUEST=NOT_EXECUTED"
+          echo "KAFKA_LLVM_DURABLE_BROKER=NOT_EXECUTED"
