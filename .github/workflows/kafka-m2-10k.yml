@@ -1,0 +1,39 @@
+name: M2 10k durable Kafka Java-client recovery (host-only)
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kafka-m2-10k-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  durable-10k:
+    name: Official Kafka Java client 10k SIGKILL/restart (JAVA GUEST DOUBLE, NOT ATTO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Confirm exact PR head, tree and bounded guest scope
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "SOURCE_HEAD=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "ATTO_GUEST=NOT_EXECUTED"
+          echo "BENCHMARK_SCOPE=HOST_ONLY_JAVA_DOUBLE_10000"
+      - name: Java official client 10,000 record durable fsync, forced kill and recovery
+        shell: bash
+        run: bash scripts/test-durable-kill-restart.sh --java-double 19312 10000

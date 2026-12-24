@@ -249,6 +249,25 @@ public final class KafkaBridgeHostTest {
                 ok(offsets.size() == 16, "concurrent requests have distinct actor offsets");
                 for (long v = 1; v <= 16; v++) ok(offsets.contains(v), "no offset gap or duplicate");
                 ok(latest(server.port) == 17, "17 actor-owned appends");
+                try (Socket seek = connect(server.port)) {
+                    KafkaWire.Cursor selected = new KafkaWire.Cursor(exchange(seek, 1, 4,
+                            222, fetch(16)));
+                    ok(selected.i32() == 0 && selected.i32() == 1,
+                            "bounded fetch throttle/topics");
+                    ok("events".equals(selected.legacyString(false, 249)),
+                            "bounded fetch topic");
+                    ok(selected.i32() == 1 && selected.i32() == 0 && selected.i16() == 0,
+                            "bounded fetch partition");
+                    ok(selected.i64() == 17 && selected.i64() == 17,
+                            "bounded fetch high watermark");
+                    ok(selected.i32() == 0, "bounded fetch aborted transactions");
+                    byte[] wire = selected.nullableBytes(KafkaWire.MAX_FRAME);
+                    ok(wire != null && KafkaWire.parseBatches(wire).size() == 1,
+                            "only requested suffix record returned");
+                    ok(ByteBuffer.wrap(wire).order(ByteOrder.BIG_ENDIAN).getLong(0) == 16,
+                            "bounded fetch honors offset 16");
+                    selected.atEnd();
+                }
             } finally {
                 pool.shutdownNow();
             }
@@ -327,6 +346,9 @@ public final class KafkaBridgeHostTest {
         int cursor = 0;
         String staged = null;
         boolean durableMode = false;
+        boolean seeking = false;
+        int seekValue = 0;
+        int seekBits = 0;
         out.println("READY");
         for (String op; (op = reader.readLine()) != null;) {
             switch (op) {
@@ -370,6 +392,31 @@ public final class KafkaBridgeHostTest {
                     batches.add(staged);
                     staged = null;
                     out.println("APPENDED");
+                }
+                case "HIGH_WATERMARK" -> {
+                    out.println(batches.size());
+                    out.println("OFFSET");
+                }
+                case "SEEK_BEGIN" -> {
+                    if (staged != null || seeking) { out.println("ERR"); continue; }
+                    seeking = true;
+                    seekValue = 0;
+                    seekBits = 0;
+                    out.println("OK");
+                }
+                case "S0", "S1" -> {
+                    if (!seeking || seekBits >= 17) { out.println("ERR"); continue; }
+                    seekValue = seekValue * 2 + (op.equals("S1") ? 1 : 0);
+                    seekBits++;
+                    out.println("OK");
+                }
+                case "SEEK_END" -> {
+                    if (!seeking || seekBits != 17 || seekValue > batches.size()) {
+                        seeking = false; out.println("ERR"); continue;
+                    }
+                    seeking = false;
+                    cursor = seekValue;
+                    out.println("OK");
                 }
                 case "RESET" -> { cursor = 0; out.println("OK"); }
                 case "NEXT" -> {

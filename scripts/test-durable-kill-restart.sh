@@ -11,7 +11,7 @@ mode="$1"
 port="${2:-19092}"
 count="${3:-128}"
 if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65534)); then exit 64; fi
-if [[ ! "$count" =~ ^[0-9]{1,4}$ ]] || ((10#$count < 1 || 10#$count > 2000)); then exit 64; fi
+if [[ ! "$count" =~ ^[0-9]{1,5}$ ]] || ((10#$count < 1 || 10#$count > 10000)); then exit 64; fi
 for tool in java javac mvn; do command -v "$tool" >/dev/null || exit 69; done
 if [[ "$mode" != "--java-double" ]]; then
   if [[ ! "${ATTO_COMPILER_EXPECTED_HEAD:-}" =~ ^[0-9a-f]{40}$ ]]; then
@@ -68,7 +68,7 @@ launch() {
   fi
   pid=$!
   local ready="ATTO_KAFKA_EXPERIMENTAL_DURABLE=127.0.0.1:$current_port"
-  for ((i=0; i<600; i++)); do
+  for ((i=0; i<1800; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
       tail -n 80 "$tmp/server.err" >&2 || true
       echo "RECOVERY_BROKER_NOT_STARTED=$label" >&2; exit 1

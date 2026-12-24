@@ -83,7 +83,7 @@ public final class KafkaOfficialClientContractTest {
         p.put(ConsumerConfig.FETCH_MAX_BYTES_CONFIG, "1048576");
         p.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, "65536");
         p.put(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG, "9000");
-        p.put(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "12000");
+        p.put(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "60000");
         p.put(ConsumerConfig.RECONNECT_BACKOFF_MS_CONFIG, "50");
         return p;
     }
@@ -99,7 +99,7 @@ public final class KafkaOfficialClientContractTest {
         }
         int port = Integer.parseInt(args[1]);
         int count = Integer.parseInt(args[2]);
-        if (port < 1 || port > 65535 || count < 1 || count > 2000) {
+        if (port < 1 || port > 65535 || count < 1 || count > 10000) {
             throw new IllegalArgumentException("invalid port/record count");
         }
         String bootstrap = "127.0.0.1:" + port;
@@ -124,7 +124,7 @@ public final class KafkaOfficialClientContractTest {
                 consumerProperties(bootstrap))) {
             consumer.assign(java.util.List.of(partition));
             consumer.seek(partition, 0);
-            final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
+            final long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(12);
             while (received < count && System.nanoTime() < end) {
                 ConsumerRecords<byte[],byte[]> records = consumer.poll(Duration.ofMillis(300));
                 for (ConsumerRecord<byte[],byte[]> record : records.records(partition)) {

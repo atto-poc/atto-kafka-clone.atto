@@ -88,7 +88,7 @@ public final class KafkaOfficialClientRestartTest {
             try (KafkaConsumer<byte[],byte[]> c = new KafkaConsumer<>(consumer(address))) {
                 c.assign(List.of(tp));
                 c.seek(tp, 0);
-                long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+                long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(15);
                 while (received < count && System.nanoTime() < deadline) {
                     for (ConsumerRecord<byte[],byte[]> r : c.poll(Duration.ofMillis(250)).records(tp)) {
                         if (r.offset() != received

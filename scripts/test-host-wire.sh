@@ -16,9 +16,11 @@ javac --release 21 -d "$dir" \
   "$root/bridge/PartitionDiskLog.java" \
   "$root/bridge/KafkaAttoTcpBridge.java" \
   "$root/bridge/KafkaBridgeHostTest.java" \
-  "$root/bridge/PartitionDiskLogTest.java"
+  "$root/bridge/PartitionDiskLogTest.java" \
+  "$root/bridge/KafkaFaultBoundaryTest.java"
 java -ea -Dkafka.golden.hex="$root/fixtures/kafka_magic2_one_record.hex" -cp "$dir" KafkaWireTest
 java -ea -cp "$dir" KafkaTcpProbeTest
 java -ea -cp "$dir" KafkaBridgeHostTest
 
 (cd "$root" && java -ea -cp "$dir" PartitionDiskLogTest)
+(cd "$root" && java -ea -cp "$dir" KafkaFaultBoundaryTest --java-double)

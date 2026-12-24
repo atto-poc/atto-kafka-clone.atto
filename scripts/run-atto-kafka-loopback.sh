@@ -87,6 +87,18 @@ if ! diff -u "$root/guest/kafka_partition_durable.expected" "$dir/durable-guest.
   exit 1
 fi
 echo "ATTO_KAFKA_DURABLE_GUEST_PREFLIGHT=EXECUTED_PASS"
+# Prove random-access cursor and bounded range IPC are accepted by the real
+# compiler, not just the Java stand-in. Fixed 17-bit cursor, no string cast.
+if ! java -cp "$dir:$cp" AttoKafkaGuestMain "$guest" \
+    < "$root/guest/kafka_partition_range.input" > "$dir/range-guest.out"; then
+  echo "ATTO_KAFKA_RANGE_GUEST_PREFLIGHT=FAILED_NO_LISTENER" >&2
+  exit 1
+fi
+if ! diff -u "$root/guest/kafka_partition_range.expected" "$dir/range-guest.out"; then
+  echo "ATTO_KAFKA_RANGE_GUEST_TRANSCRIPT=FAILED_NO_LISTENER" >&2
+  exit 1
+fi
+echo "ATTO_KAFKA_RANGE_GUEST_PREFLIGHT=EXECUTED_PASS"
 if [[ -n "$durable_dir" ]]; then
   exec java -cp "$dir" KafkaAttoTcpBridge "$port" --durable-dir "$durable_dir" -- \
     java -cp "$dir:$cp" AttoKafkaGuestMain "$guest"
