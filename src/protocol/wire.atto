@@ -1,0 +1,238 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Kafka TCP framing and a deliberately small, version-pinned request subset,
+// decoded with `packet {}` field patterns. Same limits as bridge/KafkaWire.java.
+//
+//   frame         = size:i32be (10..MAX_FRAME) payload:bytes[size]
+//   header v1     = api_key:i16be api_version:i16be correlation_id:i32be
+//                   client_id:nullable_string(i16be length)
+//   Produce v3    = transactional_id acks:i16be timeout_ms:i32be [topic [partition records]]
+//   Fetch v4      = replica_id max_wait min_bytes max_bytes isolation [topic [partition offset max]]
+//   ListOffsets v1, Metadata v1, ApiVersions v0..v2 (non-flexible only)
+//
+// Flexible (tagged-field) versions are refused, not half-parsed. Anything
+// unknown is a typed error that the connection turns into a Kafka error code
+// or a close, never an exception that kills the broker.
+
+import ns text from std.text;
+import records from +src/protocol/records;
+
+define pub const MAX_FRAME: int = 8 * 1024 * 1024;
+define pub const MAX_CLIENT_ID: int = 1024;
+define pub const MAX_STRING: int = 16 * 1024;
+define pub const MAX_TOPICS: int = 128;
+define pub const MAX_PARTITIONS: int = 4096;
+
+// Pattern enum over api_key: members are disjoint and total over i16.
+define pub enum ApiKey as
+  Produce -> on 0
+  Fetch -> on 1
+  ListOffsets -> on 2
+  Metadata -> on 3
+  ApiVersions -> on 18
+  Other -> on _
+end
+
+define pub struct RequestHeader as
+  i16 api_key;
+  i16 api_version;
+  i32 correlation_id;
+  Option<string> client_id;
+end
+
+define pub struct ProducePartition as
+  i32 partition;
+  Bytes batch;
+end
+
+define pub struct FetchPartition as
+  i32 partition;
+  i64 fetch_offset;
+  i32 max_bytes;
+end
+
+define pub enum Request as
+  ApiVersions(i16)
+  Metadata(List<string>)
+  Produce(i16, i32, List<(string, List<ProducePartition>)>)      // acks, timeout, topics
+  Fetch(i32, i32, List<(string, List<FetchPartition>)>)          // max_wait_ms, max_bytes
+  ListOffsets(List<(string, List<(i32, i64)>)>)                  // partition, timestamp
+end
+
+define pub enum WireError as
+  BadFrame(i32)
+  Truncated(string)
+  UnsupportedVersion(i16, i16)    // api key, version
+  UnknownApi(i16)
+  TooMany(string, int)
+  BadString(string)
+  ReplicaRefused(string)          // consumer-only profile: no replica requests
+end
+
+// --- framing ---------------------------------------------------------------------------
+
+// Returns the payload and the unconsumed tail; None means "need more bytes".
+pub fnc next_frame(ByteView buffer) -> Result<Option<(ByteView, ByteView)>, WireError> {
+  return match<Result<Option<(ByteView, ByteView)>, WireError>> buffer over
+    on packet { size: i32be, ..rest } when size lt 10 or size gt MAX_FRAME -> Err(WireError.BadFrame(size)),
+    on packet { size: i32be, payload: bytes[size], ..rest } -> Ok(Some((payload, rest))),
+    on _ -> Ok(None)                                  // partial frame: wait for more input
+  end;
+}
+
+pub fnc decode_header(ByteView payload) -> Result<(RequestHeader, ByteView), WireError> {
+  return match<Result<(RequestHeader, ByteView), WireError>> payload over
+    on packet {
+      api_key: i16be,
+      api_version: i16be,
+      correlation_id: i32be,
+      ..rest
+    } -> {
+      val (client_id, body) = nullable_string(rest, MAX_CLIENT_ID)?;
+      ^ Ok((RequestHeader(:api_key, :api_version, :correlation_id, :client_id), body));
+    },
+    on _ -> Err(WireError.Truncated("request header"))
+  end;
+}
+
+pub fnc decode_request(RequestHeader header, ByteView body) -> Result<Request, WireError> {
+  ^ match<Result<Request, WireError>> (header.api_key, header.api_version) over
+    on (ApiKey.ApiVersions, v) when v gte 0 and v lte 2 -> Ok(Request.ApiVersions(v)),
+    on (ApiKey.Metadata, 1) -> decode_metadata(body),
+    on (ApiKey.Produce, 3) -> decode_produce(body),
+    on (ApiKey.Fetch, 4) -> decode_fetch(body),
+    on (ApiKey.ListOffsets, 1) -> decode_list_offsets(body),
+    on (ApiKey.Other, _) -> Err(WireError.UnknownApi(header.api_key)),
+    on (key, version) -> Err(WireError.UnsupportedVersion(key, version))
+  end;
+}
+
+// --- bodies -------------------------------------------------------------------------------
+
+fnc decode_metadata(ByteView body) -> Result<Request, WireError> {
+  val (topics, rest) = array(body, MAX_TOPICS, |view| -> string(view, MAX_STRING))?;
+  guard rest.size eq 0 { return Err(WireError.Truncated("metadata trailing bytes")); }
+  ^ Ok(Request.Metadata(topics));
+}
+
+fnc decode_produce(ByteView body) -> Result<Request, WireError> {
+  val (_transactional_id, v1) = nullable_string(body, MAX_STRING)?;
+  val (acks, timeout_ms, v2) = match<Result<(i16, i32, ByteView), WireError>> v1 over
+    on packet { acks: i16be, timeout_ms: i32be, ..rest } -> Ok((acks, timeout_ms, rest)),
+    on _ -> Err(WireError.Truncated("produce acks/timeout"))
+  end?;
+  val (topics, rest) = array(v2, MAX_TOPICS, |view| -> seq
+    let (name, after_name) = string(view, MAX_STRING)?,
+    let (partitions, after) = array(after_name, MAX_PARTITIONS, |p| -> match<Result<(ProducePartition, ByteView), WireError>> p over
+      on packet { partition: i32be, size: i32be, batch: bytes[size], ..tail } when size gte 0 ->
+        Ok((ProducePartition(:partition, batch: copy! batch), tail)),
+      on _ -> Err(WireError.Truncated("produce partition"))
+    end)?,
+    Ok(((name, partitions), after)))?;
+  guard rest.size eq 0 { return Err(WireError.Truncated("produce trailing bytes")); }
+  ^ Ok(Request.Produce(acks, timeout_ms, topics));
+}
+
+fnc decode_fetch(ByteView body) -> Result<Request, WireError> {
+  ^ match<Result<Request, WireError>> body over
+    on packet {
+      replica_id: i32be,
+      max_wait_ms: i32be,
+      min_bytes: i32be,
+      max_bytes: i32be,
+      isolation_level: i8,
+      ..topics_view
+    } when replica_id eq -1 and isolation_level eq 0 -> {
+      // Consumer-only profile: replica fetches and read_committed are refused.
+      val (topics, rest) = array(topics_view, MAX_TOPICS, |view| -> seq
+        let (name, after_name) = string(view, MAX_STRING)?,
+        let (partitions, after) = array(after_name, MAX_PARTITIONS, |p| -> match<Result<(FetchPartition, ByteView), WireError>> p over
+          on packet { partition: i32be, fetch_offset: i64be, max: i32be, ..tail } when max gte 0 ->
+            Ok((FetchPartition(:partition, :fetch_offset, max_bytes: max), tail)),
+          on _ -> Err(WireError.Truncated("fetch partition"))
+        end)?,
+        Ok(((name, partitions), after)))?;
+      guard rest.size eq 0 { return Err(WireError.Truncated("fetch trailing bytes")); }
+      ^ Ok(Request.Fetch(max_wait_ms, max_bytes, topics));
+    },
+    on packet { replica_id: i32be, ..rest } when replica_id neq -1 -> Err(WireError.ReplicaRefused("Fetch")),
+    on _ -> Err(WireError.Truncated("fetch header"))
+  end;
+}
+
+fnc decode_list_offsets(ByteView body) -> Result<Request, WireError> {
+  ^ match<Result<Request, WireError>> body over
+    on packet { replica_id: i32be, ..topics_view } when replica_id eq -1 -> {
+      val (topics, rest) = array(topics_view, MAX_TOPICS, |view| -> seq
+        let (name, after_name) = string(view, MAX_STRING)?,
+        let (partitions, after) = array(after_name, MAX_PARTITIONS, |p| -> match<Result<((i32, i64), ByteView), WireError>> p over
+          on packet { partition: i32be, timestamp: i64be, ..tail } -> Ok(((partition, timestamp), tail)),
+          on _ -> Err(WireError.Truncated("list offsets partition"))
+        end)?,
+        Ok(((name, partitions), after)))?;
+      guard rest.size eq 0 { return Err(WireError.Truncated("list offsets trailing bytes")); }
+      ^ Ok(Request.ListOffsets(topics));
+    },
+    // Replica ListOffsets is refused in the consumer-only profile (matches #49).
+    on packet { replica_id: i32be, ..rest } -> Err(WireError.ReplicaRefused("ListOffsets")),
+    on _ -> Err(WireError.Truncated("list offsets header"))
+  end;
+}
+
+// --- primitives -----------------------------------------------------------------------------
+
+fnc string(ByteView view, int max) -> Result<(string, ByteView), WireError> {
+  val (value, rest) = nullable_string(view, max)?;
+  ^ match<Result<(string, ByteView), WireError>> value over
+    on Some(s) -> Ok((s, rest)),
+    on None -> Err(WireError.BadString("null where a string is required"))
+  end;
+}
+
+fnc nullable_string(ByteView view, int max) -> Result<(Option<string>, ByteView), WireError> {
+  ^ match<Result<(Option<string>, ByteView), WireError>> view over
+    on packet { length: i16be, ..rest } when length eq -1 -> Ok((None, rest)),
+    on packet { length: i16be, raw: bytes[length], ..rest } when length gte 0 and length lte max -> {
+      val decoded = text.utf8(copy! raw).map_err(|_| -> WireError.BadString("invalid UTF-8"))?;
+      ^ Ok((Some(decoded), rest));
+    },
+    on _ -> Err(WireError.BadString("bad string length"))
+  end;
+}
+
+// i32be count followed by `count` elements; each element parser returns its tail.
+fnc array<T>(
+  ByteView view,
+  int max,
+  fnc(ByteView) -> Result<(T, ByteView), WireError> element
+) -> Result<(List<T>, ByteView), WireError> {
+  val (count, body) = match<Result<(i32, ByteView), WireError>> view over
+    on packet { count: i32be, ..rest } -> Ok((count, rest)),
+    on _ -> Err(WireError.Truncated("array count"))
+  end?;
+  guard count gte 0 and count lte max { return Err(WireError.TooMany("array", count)); }
+  let mut cursor = body;
+  let mut out = List<T>.empty();
+  for _ in 0..count do
+    val (item, rest) = element(cursor)?;
+    out.push(item);
+    set cursor <- rest;
+  done
+  ^ Ok((out, cursor));
+}
+
+// --- responses ------------------------------------------------------------------------------
+// Responses are built with an explicit-endian builder; binary-pattern
+// constructors are a separate future admission (spec/27 §3).
+
+pub fnc frame_response(i32 correlation_id, Bytes body) -> Bytes {
+  ^ Bytes.builder()
+    .i32be(4 + body.size.to_i32())
+    .i32be(correlation_id)
+    .bytes(body)
+    .build();
+}
+
+pub fnc kafka_string(string s) -> Bytes {
+  val raw = text.utf8_bytes(s);
+  ^ Bytes.builder().i16be(raw.size.to_i16()).bytes(raw).build();
+}

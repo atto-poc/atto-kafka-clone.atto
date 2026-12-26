@@ -1,12 +1,129 @@
-// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
-// Followers fetch from the active leader, verify epochs and predecessor
-// offsets, durably append and advance replicated progress.
-// Followers must truncate divergent tails only under a newer fenced epoch.
-define serial actor PartitionFollower as
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Partition follower: pulls from the active leader, verifies the epoch and
+// predecessor offsets, appends, and reports progress through its next fetch.
+// It truncates a divergent tail ONLY under a newer fenced epoch, and never
+// below the high watermark (committed data is never rewritten).
+//
+// The fetch loop is driven by delayed self-messages (Tick), not by a detached
+// task: a `do nb` task may not capture actor state (decisions/2026-12-22-
+// suspension.md rule 4), and a serial actor processes Tick, LeaderChange and
+// Stop one at a time, so a leader change can never interleave with a
+// half-applied fetch.
+//
+// Constructs: serial actor with sealed handle_state and awaits kept outside,
+// typed request/reply, `init {}` / `take_init()`, `maybe ... else`, delayed
+// self-send, exponential backoff with Duration arithmetic.
+
+import actors from std.actors;
+import time from std.time;
+import plog from +src/partition/log;
+import leader from +src/partition/leader;
+
+define pub const FETCH_MAX_BYTES: int = 1048576;
+
+define pub struct LeaderChange as
+  ActorRef<leader.PartitionLeader> leader;
+  plog.LeaderEpoch epoch;
+end
+
+define pub struct StopFollowing as end
+define struct Tick as end
+
+define pub serial actor PartitionFollower receives LeaderChange | StopFollowing | Tick as
+  init {
+    int replica_id;
+    leader.SegmentStore store;
+  }
+
   state {
-    let u64 leader_epoch: 0;
-    let u64 log_end_offset: 0;
-    let u64 high_watermark: 0;
-    let bool fenced: true;
+    let int replica_id: 0;
+    let leader.SegmentStore store: new leader.EphemeralStore();
+    let plog.PartitionLog log: new plog.PartitionLog();
+    let plog.LeaderEpoch epoch: plog.LeaderEpoch(0);
+    let Option<ActorRef<leader.PartitionLeader>> leader: None;
+    let Duration backoff: 50ms;
+    let bool stopped: false;
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> {
+      s.replica_id = startup.replica_id;
+      s.store = take! startup.store;
+    });
+    send Tick() to actors.self_ref();
+  }
+
+  susp receive(ActorMail<LeaderChange | StopFollowing | Tick> mail) -> void using state.read, state.write {
+    do match<void> mail.value over
+      is LeaderChange as change -> {
+        await self.on_leader_change(change);
+        self.handle_state(critical-write |mut s| -> { s.backoff = 50ms; });
+      }
+      is StopFollowing as _ -> {
+        self.handle_state(critical-write |mut s| -> { s.stopped = true; });
+      }
+      is Tick as _ -> {
+        guard !self.handle_state(critical-read |s| -> s.stopped) { return; }
+        val progressed = await self.fetch_once();
+        val next = self.handle_state(critical-write |mut s| -> {
+          s.backoff = if progressed then 0ms else (s.backoff * 2).min(2s) fi;
+          s.backoff
+        });
+        actors.self_ref().send_after(next, Tick());
+      }
+    end
+  }
+
+  // Divergence handling: ask the new leader where OUR last epoch ends in its
+  // log and truncate anything after it, under the newer epoch only.
+  private susp fnc on_leader_change(LeaderChange change) -> void using state.read, state.write {
+    val (current, offset) = self.handle_state(critical-read |s| -> (s.epoch, s.log.log_end_offset()));
+    guard change.epoch.value gt current.value { return; }
+    val probe = await change.leader.request(leader.ReplicaFetch(
+      replica_id: self.handle_state(critical-read |s| -> s.replica_id),
+      epoch: change.epoch, :offset, max_bytes: 0
+    ));
+    val (store, truncate_at) = self.handle_state(critical-write |mut s| -> {
+      s.leader = Some(change.leader);
+      val at = maybe
+        Ok(chunk) ?= probe;
+        chunk.epoch_end_offset.min(s.log.log_end_offset()).max(s.log.high_watermark())
+      else
+        Err() -> s.log.log_end_offset();
+      end;
+      s.log.truncate_to(at, change.epoch, s.epoch).or_throw();
+      s.epoch = change.epoch;
+      (s.store.clone_ref(), at)
+    });
+    (await store.truncate(truncate_at)).or_throw();
+  }
+
+  // One fetch round. Returns true if any batch was appended.
+  private susp fnc fetch_once() -> bool using state.read, state.write {
+    val (target, request) = self.handle_state(critical-read |s| -> (s.leader, leader.ReplicaFetch(
+      replica_id: s.replica_id, epoch: s.epoch, offset: s.log.log_end_offset(), max_bytes: FETCH_MAX_BYTES
+    )));
+    guard target.is_some() { return false; }
+    val chunk = match<Option<leader.ReplicaChunk>> await target.unwrap().request(request) over
+      on Ok(c) -> Some(c),
+      on Err(leader.KafkaError.Fenced(_)) -> None,      // a LeaderChange is on its way
+      on Err(_) -> None
+    end;
+    guard chunk.is_some() { return false; }
+    val store = self.handle_state(critical-read |s| -> s.store.clone_ref());
+    for batch in chunk.unwrap().batches do
+      // Durable first, then visible, exactly like the leader.
+      (await store.append(request.epoch, batch)).or_throw();
+      self.handle_state(critical-write |mut s| -> {
+        guard batch.header.base_offset eq s.log.log_end_offset() { return; }   // stale duplicate chunk
+        s.log.append_replicated(batch).or_throw();
+      });
+    done
+    self.handle_state(critical-write |mut s| -> {
+      val hw = chunk.unwrap().high_watermark.min(s.log.log_end_offset());
+      if hw gt s.log.high_watermark() do s.log.advance_high_watermark(hw).or_throw(); fi
+    });
+    ^ !chunk.unwrap().batches.is_empty();
   }
 end

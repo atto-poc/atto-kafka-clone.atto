@@ -1,36 +1,269 @@
-// DESIGN TARGET ONLY: NATIVE_COMPILE=NOT_EXECUTED.
-// Names below require async durable-storage capability implementation.
-// This actor owns offset assignment and fences stale leader epochs.
-// No TCP layer may invent an offset or acknowledge a write independently.
-define serial actor PartitionLeader as
-  state {
-    let u64 next_offset: 0;
-    let u64 high_watermark: 0;
-    let u64 leader_epoch: 0;
-    let bool fenced: false;
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The partition leader: sole semantic owner of offset allocation, append
+// visibility and the high watermark (docs/ARCHITECTURE.md invariants 1-5, 8).
+//
+// Replaces the old stub's `PartitionCommandLane.acquire(self)` hack: a
+// `serial` actor admits one live receive across suspension, which IS the
+// per-partition command lane (invariant 8). Every state touch is a sealed
+// handle_state section; storage awaits happen outside them, and the epoch is
+// re-checked after every await before anything is published.
+//
+// acks: 0 -> no reply, 1 -> after the leader's durable append, -1 -> after
+// the high watermark passes the batch (every in-sync replica has it).
+// Waiting acks=-1 replies are detached from their mail and settled later
+// (language/actor-job-envelope-v1.md: admission is not settlement).
+
+import actors from std.actors;
+import collections from std.collections;
+import records from +src/protocol/records;
+import plog from +src/partition/log;
+
+define pub enum Acks as
+  None_
+  Leader
+  All
+end
+
+pub fnc acks_from(i16 raw) -> Option<Acks> {
+  ^ match<Option<Acks>> raw over
+    on 0 -> Some(Acks.None_),
+    on 1 -> Some(Acks.Leader),
+    on -1 -> Some(Acks.All),
+    on _ -> None
+  end;
+}
+
+define pub enum KafkaError as
+  NotLeader(plog.LeaderEpoch)
+  Fenced(plog.LeaderEpoch)
+  CorruptMessage(records.RecordError)
+  Log(plog.LogError)
+  Storage(string)
+  NotEnoughReplicas(int, int)          // in-sync, required
+  RequestTimedOut
+end
+
+// --- durable storage boundary -----------------------------------------------------------
+// Segment files, indexes and fsync are a separate gate (docs/ARCHITECTURE.md
+// "Storage format"). The leader depends only on this interface.
+
+define pub interface SegmentStore as
+  susp fnc append(plog.LeaderEpoch epoch, records.RecordBatch batch) -> Result<void, string>;
+  susp fnc truncate(i64 offset) -> Result<void, string>;
+end
+
+// In-memory store for the ephemeral profile (same scope as guest/).
+define pub class EphemeralStore implements SegmentStore as
+  pub susp fnc append(plog.LeaderEpoch epoch, records.RecordBatch batch) -> Result<void, string> :: Ok(void) end
+  pub susp fnc truncate(i64 offset) -> Result<void, string> :: Ok(void) end
+end
+
+// --- messages ---------------------------------------------------------------------------
+
+define pub class Produce implements actors.UnaryRequest<Result<i64, KafkaError>> as
+  const plog.LeaderEpoch expected_epoch;
+  const Bytes batch;
+  const Acks acks;
+end
+
+define pub class Fetch implements actors.UnaryRequest<Result<(i64, List<records.RecordBatch>), KafkaError>> as
+  const i64 offset;
+  const int max_bytes;
+end
+
+// A follower's fetch doubles as its progress report: fetching from `offset`
+// means it durably holds everything below it.
+define pub class ReplicaFetch implements actors.UnaryRequest<Result<ReplicaChunk, KafkaError>> as
+  const int replica_id;
+  const plog.LeaderEpoch epoch;
+  const i64 offset;
+  const int max_bytes;
+end
+
+define pub struct ReplicaChunk as
+  List<records.RecordBatch> batches;
+  i64 high_watermark;
+  i64 epoch_end_offset;            // for divergence detection
+end
+
+define pub class ListOffsets implements actors.UnaryRequest<Result<i64, KafkaError>> as
+  const i64 timestamp;             // -2 earliest, -1 latest; others unsupported
+end
+
+define pub struct BecomeLeader as
+  plog.LeaderEpoch epoch;
+  Set<int> in_sync_replicas;
+  int min_in_sync;
+end
+
+// --- the actor -------------------------------------------------------------------------
+
+define pub serial actor PartitionLeader
+  receives Produce | Fetch | ReplicaFetch | ListOffsets | BecomeLeader as
+  init {
+    int broker_id;
+    SegmentStore store;
   }
 
-  async append(u64 expected_epoch, Bytes batch, AckPolicy acks) -> Result<AppendAck, KafkaError> ::
-    val ticket = await PartitionCommandLane.acquire(self)?;
-    defer { ticket.release(); }
-    val reservation = self.handle_state(critical-read |s| -> {
-      if s.fenced || expected_epoch != s.leader_epoch then
-        return Err(KafkaError.not_leader());
-      fi
-      return Ok(s.next_offset);
+  state {
+    let int broker_id: 0;
+    let SegmentStore store: new EphemeralStore();
+    let plog.PartitionLog log: new plog.PartitionLog();
+    let plog.LeaderEpoch epoch: plog.LeaderEpoch(0);
+    let bool fenced: true;                                // not leader until BecomeLeader
+    let Map<int, i64> replica_progress: {};               // replica -> log end it holds
+    let int min_in_sync: 1;
+    // (last offset of the batch, its base offset, the detached reply)
+    let collections.Deque<(i64, i64, actors.Reply<Result<i64, KafkaError>>)> waiting_all: collections.Deque.empty();
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> {
+      s.broker_id = startup.broker_id;
+      s.store = take! startup.store;
     });
-    val offset = reservation?;
-    // DurableStore validates CRC, batch continuity and epoch before fsync.
-    // Never publish a new offset until the append outcome is known.
-    val stored = await DurableStore.append_owned(self, expected_epoch, offset, rt take batch)?;
-    self.handle_state(critical-write |s| -> {
-      if s.fenced || s.leader_epoch != expected_epoch then
-        return Err(KafkaError.fenced());
+  }
+
+  susp receive(ActorMail<Produce | Fetch | ReplicaFetch | ListOffsets | BecomeLeader> mail) -> void
+    using state.read, state.write {
+    do match<void> mail.value over
+      is Produce as request -> { await self.produce(take! mail, request); }
+      is Fetch as request -> { mail.respond_with(self.fetch(request)).or_throw(); }
+      is ReplicaFetch as request -> { mail.respond_with(self.replica_fetch(request)).or_throw(); }
+      is ListOffsets as request -> { mail.respond_with(self.list_offsets(request)).or_throw(); }
+      is BecomeLeader as change -> { self.become_leader(change); }
+    end
+  }
+
+  private susp fnc produce(take! ActorMail<Produce> mail, Produce request) -> void using state.read, state.write {
+    // 1. Validate the client's bytes before touching state (invariant 10).
+    val batch = match<Option<records.RecordBatch>> records.decode_batch(request.batch) over
+      on Ok(b) -> Some(b),
+      on Err(error) -> {
+        mail.respond_with(Err(KafkaError.CorruptMessage(error))).or_throw();
+        None
+      }
+    end;
+    guard batch.is_some() { return; }
+
+    // 2. Prepare under a read section: epoch check and offset stamping. Nothing
+  //    is published yet; this serial actor admits no other receive until we
+  //    commit, so the stamped base offset cannot be taken by anyone else.
+    val prepared = match<Option<(SegmentStore, records.RecordBatch)>> self.handle_state(critical-read |s| -> {
+      guard !s.fenced and s.epoch eq request.expected_epoch {
+        return Err(KafkaError.NotLeader(s.epoch));
+      }
+      val in_sync = 1 + s.replica_progress.length;
+      guard request.acks neq Acks.All or in_sync gte s.min_in_sync {
+        return Err(KafkaError.NotEnoughReplicas(in_sync, s.min_in_sync));
+      }
+      val stamped = s.log.prepare(batch.unwrap(), s.epoch).map_err(|e| -> KafkaError.Log(e))?;
+      Ok((s.store.clone_ref(), stamped))
+    }) over
+      on Ok(pair) -> Some(pair),
+      on Err(error) -> { mail.respond_with(Err(error)).or_throw(); None }
+    end;
+    guard prepared.is_some() { return; }
+    val (store, stamped) = prepared.unwrap();
+
+    // 3. Durable append OUTSIDE any guard. Only after it succeeds is the batch
+    //    committed to the visible log; a storage failure leaves no trace.
+    val stored = await store.append(request.expected_epoch, stamped);
+    val outcome = self.handle_state(critical-write |mut s| -> {
+      guard !s.fenced and s.epoch eq request.expected_epoch {
+        // Fenced while the append was in flight: the new leader truncates.
+        return Err(KafkaError.Fenced(s.epoch));
+      }
+      do match<void> stored over
+        on Err(why) -> { return Err(KafkaError.Storage(why)); }
+        on Ok(_) -> {}
+      end
+      s.log.commit(stamped);
+      // A single-replica partition commits immediately.
+      if s.replica_progress.is_empty() do
+        s.log.advance_high_watermark(s.log.log_end_offset()).or_throw();
       fi
-      s.next_offset = stored.last_offset + 1;
-      return Ok(());
-    })?;
-    // acks=all waits for ISR quorum/high-watermark; never assume leader fsync is enough.
-    return await ReplicationBarrier.ack_when_safe(self, expected_epoch, stored, acks);
-  end
+      Ok(stamped.header.base_offset)
+    });
+
+    // 4. Reply according to acks.
+    do match<void> (request.acks, outcome) over
+      on (Acks.None_, _) -> {}
+      on (_, Err(error)) -> { mail.respond_with(Err(error)).or_throw(); }
+      on (Acks.Leader, Ok(base)) -> { mail.respond_with(Ok(base)).or_throw(); }
+      on (Acks.All, Ok(base)) -> {
+        val reply = mail.detach_reply();
+        self.handle_state(critical-write |mut s| -> {
+          if s.log.high_watermark() gt stamped.last_offset() do
+            reply.settle(Ok(base));
+          else
+            s.waiting_all.push_back((stamped.last_offset(), base, take! reply));
+          fi
+        });
+      }
+    end
+  }
+
+  private fnc fetch(Fetch request) -> Result<(i64, List<records.RecordBatch>), KafkaError> using state.read {
+    ^ self.handle_state(critical-read |s| -> {
+      guard !s.fenced { return Err(KafkaError.NotLeader(s.epoch)); }
+      s.log.fetch(request.offset, request.max_bytes)
+        .map(|batches| -> (s.log.high_watermark(), batches))
+        .map_err(|e| -> KafkaError.Log(e))
+    });
+  }
+
+  private fnc replica_fetch(ReplicaFetch request) -> Result<ReplicaChunk, KafkaError> using state.write {
+    ^ self.handle_state(critical-write |mut s| -> {
+      guard !s.fenced and request.epoch eq s.epoch { return Err(KafkaError.Fenced(s.epoch)); }
+      // Progress report, then a high-watermark recomputation (invariant 5):
+      // HW = min(leader LEO, every in-sync replica's fetch offset).
+      s.replica_progress.upsert(request.replica_id => request.offset);
+      val candidate = s.replica_progress.values().iter()
+        .fold(s.log.log_end_offset(), |low, held| -> if held lt low then held else low fi);
+      if candidate gt s.log.high_watermark() do
+        s.log.advance_high_watermark(candidate).or_throw();
+        // Settle every acks=-1 waiter whose batch is now below the HW, in order.
+        loop {
+          val ready = s.waiting_all.front().map(|(last, _, _)| -> last lt s.log.high_watermark()).unwrap_or(false);
+          unless ready { break; }
+          val (_, base, reply) = s.waiting_all.pop_front().unwrap();
+          reply.settle(Ok(base));
+        }
+      fi
+      val batches = s.log.fetch_for_replica(request.offset, request.max_bytes).map_err(|e| -> KafkaError.Log(e))?;
+      Ok(ReplicaChunk(
+        :batches,
+        high_watermark: s.log.high_watermark(),
+        epoch_end_offset: s.log.end_offset_for_epoch(request.epoch)
+      ))
+    });
+  }
+
+  private fnc list_offsets(ListOffsets request) -> Result<i64, KafkaError> using state.read {
+    ^ self.handle_state(critical-read |s| -> match<Result<i64, KafkaError>> request.timestamp over
+      on -2 -> Ok(s.log.log_start_offset()),
+      on -1 -> Ok(s.log.high_watermark()),        // consumers see committed data only
+      on _ -> Err(KafkaError.Storage("timestamp index not implemented"))
+    end);
+  }
+
+  // A newer epoch fences everything older (invariant 4). Waiting acks=-1
+  // producers fail as Fenced rather than hang.
+  private fnc become_leader(BecomeLeader change) -> void using state.write {
+    self.handle_state(critical-write |mut s| -> {
+      guard change.epoch.value gt s.epoch.value { return; }
+      s.epoch = change.epoch;
+      s.fenced = false;
+      s.min_in_sync = change.min_in_sync;
+      s.replica_progress = change.in_sync_replicas.iter()
+        .filter(|id| -> id neq s.broker_id)
+        .map(|id| -> id => s.log.high_watermark())
+        .collect_map();
+      for (_, _, reply) in s.waiting_all.drain() do
+        reply.settle(Err(KafkaError.Fenced(change.epoch)));
+      done
+    });
+  }
 end

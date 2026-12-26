@@ -1,12 +1,200 @@
-// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
-// KRaft consensus applies to metadata, NOT one Raft group per data partition.
-// Persist term/vote before responses; bind elections to epochs; snapshots
-// carry log identity and checksums. Quorum is majority, never just an ISR.
-define serial actor MetadataController as
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// KRaft metadata controller. Raft applies to METADATA only: data partitions
+// replicate Kafka-style (src/partition/), never one Raft group per partition.
+//
+// The safety-critical ordering is explicit: term and vote are persisted
+// BEFORE any response leaves the actor; an unpersisted vote could be granted
+// twice across a crash. Vote and append decisions are pure functions with
+// contracts so they can be checked exhaustively against the bounded models
+// that atto-raft.atto already executes.
+//
+// Constructs: pure decisions with requires/ensures, newtypes, typed tuple
+// match, term-tagged delayed self-messages for election timeouts, vote
+// replies as mail (a serial actor never awaits a peer that may await it),
+// detached tasks that capture no actor state, sealed state.
+
+import actors from std.actors;
+import time from std.time;
+import random from std.random;
+
+define pub newtype Term(u64);
+define pub newtype NodeId(i32) where value gte 0; end
+define pub newtype LogIndex(u64);
+
+define pub enum Role as
+  Follower
+  Candidate
+  Leader
+end
+
+define pub struct Persistent as
+  Term current_term;
+  Option<NodeId> voted_for;
+end
+
+define pub struct LogPosition as
+  Term last_term;
+  LogIndex last_index;
+end
+
+define pub struct VoteRequest as
+  Term term;
+  NodeId candidate;
+  LogPosition candidate_log;
+end
+
+define pub struct VoteResponse as
+  Term term;
+  bool granted;
+end
+
+// Candidate's log is at least as up to date as ours (Raft §5.4.1).
+pub fnc up_to_date(LogPosition candidate, LogPosition ours) -> bool {
+  ^ candidate.last_term.value gt ours.last_term.value
+    or (candidate.last_term eq ours.last_term and candidate.last_index.value gte ours.last_index.value);
+}
+
+// Pure vote decision: new persistent state + response. At most one vote per
+// term: once voted_for is set in a term, only the same candidate is re-granted.
+pub fnc decide_vote(Persistent state, LogPosition ours, VoteRequest request) -> (Persistent, VoteResponse)
+  ensures |result| -> result.0.current_term.value gte state.current_term.value;
+  ensures |result| -> !result.1.granted or result.0.voted_for eq Some(request.candidate);
+::
+  val stepped = if request.term.value gt state.current_term.value
+    then Persistent(current_term: request.term, voted_for: None)
+    else state fi;
+  val grant = request.term eq stepped.current_term
+    and (stepped.voted_for.is_none() or stepped.voted_for eq Some(request.candidate))
+    and up_to_date(request.candidate_log, ours);
+  val next = if grant then stepped with {voted_for: Some(request.candidate)} else stepped fi;
+  ^ (next, VoteResponse(term: next.current_term, granted: grant));
+end
+
+pub fnc majority(int voters) -> int :: voters / 2 + 1 end
+
+// --- persistence --------------------------------------------------------------------------
+
+define pub interface QuorumStateStore as
+  susp fnc persist(Persistent state) -> Result<void, string>;     // fsync before returning
+  susp fnc load() -> Result<Persistent, string>;
+end
+
+// --- actor ------------------------------------------------------------------------------------
+
+define pub class RequestVote implements actors.UnaryRequest<VoteResponse> as
+  const VoteRequest vote;
+end
+
+define struct ElectionTimeout as
+  Term armed_in;
+end
+
+// A peer's answer, delivered back as mail so this serial actor never blocks
+// on a peer while that peer may be waiting on us.
+define struct VoteResult as
+  Term term;
+  VoteResponse response;
+end
+
+define pub serial actor MetadataController receives RequestVote | ElectionTimeout | VoteResult as
+  init {
+    NodeId id;
+    List<ActorRef<MetadataController>> peers;
+    QuorumStateStore store;
+  }
   state {
-    let u64 current_term: 0;
-    let u64 commit_index: 0;
-    let u64 last_applied: 0;
-    let bool leader: false;
+    let NodeId id: NodeId(0);
+    let List<ActorRef<MetadataController>> peers: [];
+    let QuorumStateStore store;
+    let Persistent persistent: Persistent(current_term: Term(0), voted_for: None);
+    let LogPosition log: LogPosition(last_term: Term(0), last_index: LogIndex(0));
+    let Role role: Role.Follower;
+    let LogIndex commit_index: LogIndex(0);
+    let int votes: 0;
+  }
+
+  susp on_start() -> void using state.write {
+    val startup = self.take_init();
+    // Recover term/vote before serving anything.
+    val recovered = (await startup.store.load()).or_throw();
+    val term = self.handle_state(critical-write |mut s| -> {
+      s.id = startup.id;
+      s.peers = startup.peers;
+      s.store = take! startup.store;
+      s.persistent = recovered;
+      s.persistent.current_term
+    });
+    self.arm_timeout(term);
+  }
+
+  susp receive(ActorMail<RequestVote | ElectionTimeout | VoteResult> mail) -> void using state.read, state.write {
+    do match<void> mail.value over
+      is RequestVote as request -> {
+        val (current, ours, store) = self.handle_state(critical-read |s| -> (s.persistent, s.log, s.store.clone_ref()));
+        val (next, response) = decide_vote(current, ours, request.vote);
+        // Persist BEFORE replying (and before updating visible state).
+        if next neq current do
+          (await store.persist(next)).or_throw();
+        fi
+        self.handle_state(critical-write |mut s| -> {
+          if next.current_term.value gt s.persistent.current_term.value do s.role = Role.Follower; fi
+          s.persistent = next;
+        });
+        if response.granted do self.arm_timeout(next.current_term); fi
+        mail.respond_with(response).or_throw();
+      }
+      is ElectionTimeout as timeout -> {
+        val stale = self.handle_state(critical-read |s| ->
+          timeout.armed_in neq s.persistent.current_term or s.role eq Role.Leader);
+        unless stale { await self.start_election(); }
+      }
+      is VoteResult as result -> {
+        self.handle_state(critical-write |mut s| -> {
+          // Count only answers for the CURRENT candidacy.
+          guard s.role eq Role.Candidate and result.term eq s.persistent.current_term { return; }
+          if result.response.term.value gt s.persistent.current_term.value do
+            s.role = Role.Follower;        // a newer term exists; persisted on the next vote
+            return;
+          fi
+          if result.response.granted do s.votes += 1; fi
+          if s.votes gte majority(s.peers.length + 1) do s.role = Role.Leader; fi
+        });
+      }
+    end
+  }
+
+  private susp fnc start_election() -> void using state.read, state.write {
+    val (candidate_state, ours, peers, store, me) = self.handle_state(critical-read |s| -> (
+      Persistent(current_term: Term(s.persistent.current_term.value + 1), voted_for: Some(s.id)),
+      s.log, s.peers.clone(), s.store.clone_ref(), s.id
+    ));
+    (await store.persist(candidate_state)).or_throw();          // the self-vote is durable first
+    self.handle_state(critical-write |mut s| -> {
+      s.persistent = candidate_state;
+      s.role = Role.Candidate;
+      s.votes = 1;
+      // A single-voter quorum wins on its own durable self-vote.
+      if s.votes gte majority(s.peers.length + 1) do s.role = Role.Leader; fi
+    });
+    val request = VoteRequest(term: candidate_state.current_term, candidate: me, candidate_log: ours);
+    val me_ref = actors.self_ref();
+    for peer in peers do
+      // The detached task captures only immutable values and two ActorRefs,
+      // never actor state, so it is admitted (2026-12-22 suspension, rule 4).
+      do nb task {
+        val response = trap! await peer.request(RequestVote(vote: request));
+        do match<void> response over
+          on Ok(r) -> { send VoteResult(term: request.term, response: r) to me_ref; }
+          on Err() -> {}
+        end
+      };
+    done
+    self.arm_timeout(candidate_state.current_term);
+  }
+
+  // Randomized 150..300ms election timeout, tagged with the term it was armed in.
+  private fnc arm_timeout(Term term) -> void {
+    val delay = 150ms + Duration.milliseconds(random.below(150));
+    actors.self_ref().send_after(delay, ElectionTimeout(armed_in: term));
   }
 end

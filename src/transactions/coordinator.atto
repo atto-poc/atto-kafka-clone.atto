@@ -1,9 +1,163 @@
-// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
-// Track producer ID/epoch, sequence fencing, prepare/commit/abort markers,
-// last stable offset and aborted transactions. Do not claim EOS until tested.
-define serial actor TransactionCoordinator as
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Transaction coordinator: producer ids, epoch fencing of zombie producers,
+// and the prepare/commit/abort state machine. Exactly-once semantics are NOT
+// claimed: markers, last stable offset and aborted-transaction indexes in the
+// partition log are separate, untested gates.
+//
+// The state machine is event-sourced (architecture/event-sourced-actors-v1.md):
+// a pure decide() yields events, the transaction log appends them, and the
+// same pure apply() rebuilds state on recovery. Constructs: event sourcing,
+// pattern enums, newtypes, typed match over (state, command) pairs,
+// requires/ensures, `serial` actor, typed request/reply.
+
+import actors from std.actors;
+
+define pub newtype ProducerId(i64) where value gte 0; end
+define pub newtype ProducerEpoch(i16) where value gte 0; end
+define pub newtype TransactionalId(string) where value.length gte 1 and value.length lte 255; end
+
+define pub enum TxnState as
+  Empty
+  Ongoing
+  PrepareCommit
+  PrepareAbort
+  CompleteCommit
+  CompleteAbort
+end
+
+define pub struct TxnMetadata as
+  ProducerId producer_id;
+  ProducerEpoch epoch;
+  TxnState state;
+  Set<(string, i32)> partitions;
+end
+
+define pub enum TxnCommand as
+  InitProducer(TransactionalId)
+  AddPartitions(ProducerEpoch, List<(string, i32)>)
+  EndTxn(ProducerEpoch, bool)              // epoch, commit?
+  MarkersWritten
+end
+
+define pub enum TxnEvent as
+  ProducerInitialized(ProducerId, ProducerEpoch)
+  PartitionsAdded(List<(string, i32)>)
+  Preparing(bool)
+  Completed
+end
+
+define pub enum TxnError as
+  ProducerFenced(ProducerEpoch, ProducerEpoch)     // presented, current
+  InvalidTxnState(TxnState)
+  ConcurrentTransactions
+  EpochExhausted
+end
+
+define pub const MAX_EPOCH: i16 = 32766;
+
+// --- pure decision -------------------------------------------------------------------------
+
+pub fnc decide(Option<TxnMetadata> current, TxnCommand command, ProducerId next_id)
+  -> Result<List<TxnEvent>, TxnError> {
+  ^ match<Result<List<TxnEvent>, TxnError>> (current, command) over
+    // First InitProducer allocates an id; a later one bumps the epoch, which
+    // fences every zombie producer still holding the old epoch.
+    on (None, TxnCommand.InitProducer(_)) -> Ok([TxnEvent.ProducerInitialized(next_id, ProducerEpoch(0))]),
+    on (Some(meta), TxnCommand.InitProducer(_)) when meta.state eq TxnState.Ongoing -> Err(TxnError.ConcurrentTransactions),
+    on (Some(meta), TxnCommand.InitProducer(_)) when meta.epoch.value gte MAX_EPOCH -> Err(TxnError.EpochExhausted),
+    on (Some(meta), TxnCommand.InitProducer(_)) ->
+      Ok([TxnEvent.ProducerInitialized(meta.producer_id, ProducerEpoch(meta.epoch.value + 1))]),
+
+    on (None, _) -> Err(TxnError.InvalidTxnState(TxnState.Empty)),
+    on (Some(meta), TxnCommand.AddPartitions(epoch, _)) when epoch neq meta.epoch -> Err(TxnError.ProducerFenced(epoch, meta.epoch)),
+    on (Some(meta), TxnCommand.EndTxn(epoch, _)) when epoch neq meta.epoch -> Err(TxnError.ProducerFenced(epoch, meta.epoch)),
+
+    on (Some(meta), TxnCommand.AddPartitions(_, partitions)) -> match<Result<List<TxnEvent>, TxnError>> meta.state over
+      on TxnState.Empty -> Ok([TxnEvent.PartitionsAdded(partitions)]),
+      on TxnState.Ongoing -> Ok([TxnEvent.PartitionsAdded(partitions)]),
+      on TxnState.CompleteCommit -> Ok([TxnEvent.PartitionsAdded(partitions)]),
+      on TxnState.CompleteAbort -> Ok([TxnEvent.PartitionsAdded(partitions)]),
+      on other -> Err(TxnError.ConcurrentTransactions)
+    end,
+    on (Some(meta), TxnCommand.EndTxn(_, commit)) -> match<Result<List<TxnEvent>, TxnError>> meta.state over
+      on TxnState.Ongoing -> Ok([TxnEvent.Preparing(commit)]),
+      // Retried EndTxn with the same decision is idempotent; a flip is not.
+      on TxnState.PrepareCommit when commit -> Ok([]),
+      on TxnState.PrepareAbort when !commit -> Ok([]),
+      on TxnState.CompleteCommit when commit -> Ok([]),
+      on TxnState.CompleteAbort when !commit -> Ok([]),
+      on other -> Err(TxnError.InvalidTxnState(other))
+    end,
+    on (Some(meta), TxnCommand.MarkersWritten) -> match<Result<List<TxnEvent>, TxnError>> meta.state over
+      on TxnState.PrepareCommit -> Ok([TxnEvent.Completed]),
+      on TxnState.PrepareAbort -> Ok([TxnEvent.Completed]),
+      on other -> Err(TxnError.InvalidTxnState(other))
+    end
+  end;
+}
+
+// The one reducer, for live operation and recovery alike.
+pub fnc apply(Option<TxnMetadata> current, TxnEvent event) -> Option<TxnMetadata> {
+  ^ match<Option<TxnMetadata>> (current, event) over
+    on (_, TxnEvent.ProducerInitialized(id, epoch)) ->
+      Some(TxnMetadata(producer_id: id, :epoch, state: TxnState.Empty, partitions: Set.empty())),
+    on (Some(meta), TxnEvent.PartitionsAdded(added)) ->
+      Some(meta with {state: TxnState.Ongoing, partitions: meta.partitions.union(Set.from(added))}),
+    on (Some(meta), TxnEvent.Preparing(true)) -> Some(meta with {state: TxnState.PrepareCommit}),
+    on (Some(meta), TxnEvent.Preparing(false)) -> Some(meta with {state: TxnState.PrepareAbort}),
+    on (Some(meta), TxnEvent.Completed) -> Some(meta with {
+      state: if meta.state eq TxnState.PrepareCommit then TxnState.CompleteCommit else TxnState.CompleteAbort fi,
+      partitions: Set.empty()
+    }),
+    on (None, _) -> None          // unreachable for a valid journal; decide() never emits it
+  end;
+}
+
+pub fnc replay(List<TxnEvent> events) -> Option<TxnMetadata> {
+  ^ events.iter().fold(None, |state, event| -> apply(state, event));
+}
+
+// --- actor ------------------------------------------------------------------------------------
+
+define pub interface TxnLog as
+  susp fnc append(TransactionalId id, List<TxnEvent> events) -> Result<void, string>;
+end
+
+define pub class TxnRequest implements actors.UnaryRequest<Result<TxnMetadata, TxnError>> as
+  const TransactionalId id;
+  const TxnCommand command;
+end
+
+define pub serial actor TransactionCoordinator receives TxnRequest as
+  init { TxnLog log; }
   state {
-    let u64 coordinator_epoch: 0;
-    let bool fenced: false;
+    let TxnLog log;
+    let Map<TransactionalId, TxnMetadata> transactions: {};
+    let i64 next_producer_id: 1000;
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> { s.log = take! startup.log; });
+  }
+
+  susp receive(ActorMail<TxnRequest> mail) -> void using state.read, state.write {
+    val request = mail.value;
+    val (current, next_id, log) = self.handle_state(critical-read |s| ->
+      (s.transactions.get(request.id), ProducerId(s.next_producer_id), s.log.clone_ref()));
+    val events = match<Option<List<TxnEvent>>> decide(current, request.command, next_id) over
+      on Ok(list) -> Some(list),
+      on Err(error) -> { mail.respond_with(Err(error)).or_throw(); None }
+    end;
+    guard events.is_some() { return; }
+    // Durable append first; apply only what is committed.
+    (await log.append(request.id, events.unwrap())).or_throw();
+    val updated = self.handle_state(critical-write |mut s| -> {
+      val next = events.unwrap().iter().fold(current, |state, event| -> apply(state, event)).unwrap();
+      if current.is_none() do s.next_producer_id += 1; fi
+      s.transactions.upsert(request.id => next);
+      next
+    });
+    mail.respond_with(Ok(updated)).or_throw();
   }
 end
