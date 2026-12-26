@@ -81,7 +81,7 @@ end
 
 define actor Acceptor as
   susp on_start() -> void {
-    using await net.listen_tcp("127.0.0.1", PORT, backlog = 64) as listener {
+    using await net.listen_tcp("127.0.0.1", PORT, backlog = 64) as mut @listener {
       loop {
         val socket = await listener.accept();
         await spawn ConnectionActor() with {
@@ -101,7 +101,7 @@ define pub actor ConnectionActor as
   susp on_start() -> void {
     val startup = self.take_init();
     val partition = actors.named<leader.PartitionLeader>("partition/atto/0");
-    using startup.socket as socket {
+    using startup.socket as mut @socket {
       let mut buffer = ByteBuffer.with_capacity(READ_CHUNK);
       let mut pending = collections.Deque<TaskFuture<Option<Bytes>>>.empty();
       loop {
@@ -146,7 +146,7 @@ define pub actor ConnectionActor as
 end
 
 // Writes the oldest pending response. False means "close the connection".
-susp fnc write_next(borrow! mut net.TcpStream socket, borrow! mut collections.Deque<TaskFuture<Option<Bytes>>> pending) -> bool {
+susp fnc write_next(mut net.TcpStream socket, mut collections.Deque<TaskFuture<Option<Bytes>>> pending) -> bool {
   ^ match<bool> await pending.pop_front().unwrap() over
     on Some(response) -> { socket << response; true },
     on None -> false
@@ -158,7 +158,7 @@ susp fnc write_next(borrow! mut net.TcpStream socket, borrow! mut collections.De
 // None: the header itself is unreadable, so there is no correlation id to
 // answer and the connection must close.
 susp fnc handle(Bytes payload, ActorRef<leader.PartitionLeader> partition) -> Option<Bytes> {
-  using telemetry.span("kafka.request") as span {
+  using telemetry.span("kafka.request") as mut @span {
     val decoded = wire.decode_header(payload.view());
     ^ match<Option<Bytes>> decoded over
       on Err(_) -> None,
@@ -169,7 +169,7 @@ susp fnc handle(Bytes payload, ActorRef<leader.PartitionLeader> partition) -> Op
           on Err(wire.WireError.UnsupportedVersion(_, _)) -> api_versions_body(35),
           on Err(_) -> api_versions_body(35)
         end;
-        Some(wire.frame_response(header.correlation_id, response))
+        ^ Some(wire.frame_response(header.correlation_id, response))
       }
     end;
   }
