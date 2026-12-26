@@ -57,6 +57,24 @@ cannot drift apart.
   response leaves the actor, and the self-vote is durable before the
   candidacy begins.
 
+## Owner rules applied (2026-12-26)
+
+These three rules come from the language owner. They are enforced with
+`tools/lint_atto_owner_rules.py` (in the session workspace) and take precedence
+over older spec examples that differ:
+
+1. **Explicit returns.** A value-producing `{ ... }` block (a match arm block, a
+   lambda body such as a `handle_state` callback, a `maybe ... else` arm) ends
+   with `^ value`. Implicit results are allowed only in
+   `if x then y else z fi` and in `::` callable bodies.
+2. **`using ... as @name`.** A `using` scope binds a const alias with `@`, or a
+   const-mut alias with `mut @` when the scope mutates the resource (writes,
+   commits, accepts, sets span attributes).
+3. **Ownership sigils at call sites only.** `take!`, `share!` and `copy!`
+   appear on arguments, never in parameter, field or return types. Signatures
+   use `mut` and `rebind`. `borrow!` is not written; borrowing is implicit,
+   and a writable loan is `mut x`.
+
 ## Constructs used, and where they are specified
 
 | Construct | Spec source | Used in |

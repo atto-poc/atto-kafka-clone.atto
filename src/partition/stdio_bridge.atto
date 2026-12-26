@@ -97,7 +97,7 @@ define pub serial actor StdioPartition receives Line as
     val lines = self.handle_state(critical-write |mut s| -> {
       val (next, out) = step(s.bridge, mail.value.text);
       s.bridge = next;
-      (out, next.stopped)
+      ^ (out, next.stopped)
     });
     mail.respond_with(lines).or_throw();
   }

@@ -190,7 +190,7 @@ define pub serial actor GroupCoordinator implements GroupProtocol
           guard checked.phase eq GroupPhase.Stable { return Err(GroupError.RebalanceInProgress); }
           s.view = checked with {members: checked.members.with_entry(
             beat.member => Member(id: beat.member, last_heartbeat: time.now()))};
-          Ok(void)
+          ^ Ok(void)
         })).or_throw();
       }
       is CommitOffset as commit -> {
@@ -231,7 +231,7 @@ define pub serial actor GroupCoordinator implements GroupProtocol
       val arm = if s.view.phase eq GroupPhase.PreparingRebalance
         then Some((s.rebalance_timeout, RebalanceDeadline(armed_at: s.view.generation)))
         else None fi;
-      (result, arm)
+      ^ (result, arm)
     });
   }
 end
