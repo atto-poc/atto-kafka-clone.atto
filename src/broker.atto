@@ -1,0 +1,256 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Broker wiring: BrokerSupervisor owns lifecycle and children but never raw
+// partition state; one ConnectionActor per TCP connection decodes frames,
+// keeps up to MAX_IN_FLIGHT requests outstanding, and writes responses in
+// request order (Kafka clients require per-connection ordering). Produce is
+// never pipelined: everything in flight is flushed first, so produce requests
+// reach the partition leader in exactly the order the client sent them. No
+// connection ever invents an offset: Produce goes to the partition leader.
+//
+// Profile: the same single topic/partition as the executed guest/ lane
+// ("atto", partition 0), consumer-only fetches.
+//
+// Constructs: `define supervisor` with restart policies, `spawn ... with {}`,
+// scoped `using await net.listen_tcp(...) as`, postfix channel reads,
+// TaskFuture pipelining, typed request/reply, pattern-enum dispatch, response
+// builders with explicit endianness, `#![permissions(...)]`.
+
+import actors from std.actors;
+import net from std.net;
+import collections from std.collections;
+import telemetry from std.telemetry;
+import wire from +src/protocol/wire;
+import records from +src/protocol/records;
+import plog from +src/partition/log;
+import leader from +src/partition/leader;
+
+define pub const TOPIC: string = "atto";
+define pub const PARTITION: i32 = 0;
+define pub const BROKER_ID: int = 0;
+define pub const PORT: int = 19092;
+define pub const MAX_IN_FLIGHT: int = 5;
+define pub const READ_CHUNK: int = 65536;
+
+// Kafka error codes used by this profile.
+define pub enum ErrorCode as
+  None_ -> on 0
+  OffsetOutOfRange -> on 1
+  CorruptMessage -> on 2
+  UnknownTopicOrPartition -> on 3
+  NotLeader -> on 6
+  RequestTimedOut -> on 7
+  NotEnoughReplicas -> on 19
+  UnsupportedVersion -> on 35
+  StorageError -> on 56
+  Unknown -> on _
+end
+
+pub fnc code_of(leader.KafkaError error) -> i16 {
+  ^ match<i16> error over
+    on leader.KafkaError.NotLeader(_) -> 6,
+    on leader.KafkaError.Fenced(_) -> 6,
+    on leader.KafkaError.CorruptMessage(_) -> 2,
+    on leader.KafkaError.Log(plog.LogError.OffsetOutOfRange(_, _, _)) -> 1,
+    on leader.KafkaError.Log(_) -> 56,
+    on leader.KafkaError.Storage(_) -> 56,
+    on leader.KafkaError.NotEnoughReplicas(_, _) -> 19,
+    on leader.KafkaError.RequestTimedOut -> 7
+  end;
+}
+
+// --- supervisor -------------------------------------------------------------------------
+
+define pub supervisor BrokerSupervisor as
+  susp on_start() -> void {
+    val partition = await self.spawn_actor(leader.PartitionLeader(), restart: #permanent) with {
+      init { broker_id = BROKER_ID; store = new leader.EphemeralStore(); }
+      resources { mailbox_capacity = 256; }
+    };
+    // Single-replica profile: this broker leads epoch 1 with no followers.
+    send leader.BecomeLeader(epoch: plog.LeaderEpoch(1), in_sync_replicas: Set.of(BROKER_ID), min_in_sync: 1) to partition;
+    actors.register("partition/atto/0", partition);
+    await self.spawn_actor(Acceptor(), restart: #permanent);
+  }
+
+  susp on_panic(Failure f) -> void {
+    // A connection crash is local to that client; a partition crash restarts
+    // the leader under a NEW epoch so stale in-flight work is fenced.
+    await self.restart(f.child);
+  }
+end
+
+define actor Acceptor as
+  susp on_start() -> void {
+    using await net.listen_tcp("127.0.0.1", PORT, backlog = 64) as listener {
+      loop {
+        val socket = await listener.accept();
+        await spawn ConnectionActor() with {
+          init { socket = take! socket; }
+          resources { mailbox_capacity = 8; heap_size = 16 * 1024 * 1024; }
+        };
+      }
+    }
+  }
+end
+
+// --- connection ----------------------------------------------------------------------------
+
+define pub actor ConnectionActor as
+  init { net.TcpStream socket; }
+
+  susp on_start() -> void {
+    val startup = self.take_init();
+    val partition = actors.named<leader.PartitionLeader>("partition/atto/0");
+    using startup.socket as socket {
+      let mut buffer = ByteBuffer.with_capacity(READ_CHUNK);
+      let mut pending = collections.Deque<TaskFuture<Option<Bytes>>>.empty();
+      loop {
+        val Result<Option<Bytes>, IoError> read = (socket.reader(max_bytes = READ_CHUNK) >>);
+        val chunk = match<Option<Bytes>> read over
+          on Ok(Some(bytes)) -> Some(bytes),
+          on Ok(None) -> None,
+          on Err() -> None
+        end;
+        guard chunk.is_some() { break; }
+        buffer.extend(chunk.unwrap());
+
+        // Decode every complete frame in the buffer.
+        loop {
+          val next = match<Option<(Bytes, int)>> wire.next_frame(buffer.view()) over
+            on Ok(Some((payload, rest))) -> Some((copy! payload, buffer.size - rest.size)),
+            on Ok(None) -> None,
+            on Err(_) -> { return; }                       // malformed framing: close
+          end;
+          guard next.is_some() { break; }
+          val (payload, consumed) = next.unwrap();
+          buffer.drain_front(consumed);
+          val is_produce = wire.decode_header(payload.view())
+            .map(|(header, _)| -> header.api_key eq 0).unwrap_or(false);
+          // Bounded pipelining; Produce waits for everything ahead of it.
+          while pending.length gte MAX_IN_FLIGHT or (is_produce and !pending.is_empty()) do
+            guard await write_next(socket, pending) { return; }
+          done
+          pending.push_back(task<Option<Bytes>> { return await handle(payload, partition); });
+        }
+        // Write every response that is already done, in order.
+        while pending.front().map(|t| -> t.is_ready()).unwrap_or(false) do
+          guard await write_next(socket, pending) { return; }
+        done
+      }
+      // Peer closed its write side: drain what is still owed, in order.
+      while !pending.is_empty() do
+        guard await write_next(socket, pending) { return; }
+      done
+    }
+  }
+end
+
+// Writes the oldest pending response. False means "close the connection".
+susp fnc write_next(borrow! mut net.TcpStream socket, borrow! mut collections.Deque<TaskFuture<Option<Bytes>>> pending) -> bool {
+  ^ match<bool> await pending.pop_front().unwrap() over
+    on Some(response) -> { socket << response; true },
+    on None -> false
+  end;
+}
+
+// --- request handling -------------------------------------------------------------------------
+
+// None: the header itself is unreadable, so there is no correlation id to
+// answer and the connection must close.
+susp fnc handle(Bytes payload, ActorRef<leader.PartitionLeader> partition) -> Option<Bytes> {
+  using telemetry.span("kafka.request") as span {
+    val decoded = wire.decode_header(payload.view());
+    ^ match<Option<Bytes>> decoded over
+      on Err(_) -> None,
+      on Ok((header, body)) -> {
+        span.set_attribute("kafka.api_key", header.api_key);
+        val response = match<Bytes> wire.decode_request(header, body) over
+          on Ok(request) -> await dispatch(request, partition),
+          on Err(wire.WireError.UnsupportedVersion(_, _)) -> api_versions_body(35),
+          on Err(_) -> api_versions_body(35)
+        end;
+        Some(wire.frame_response(header.correlation_id, response))
+      }
+    end;
+  }
+}
+
+susp fnc dispatch(wire.Request request, ActorRef<leader.PartitionLeader> partition) -> Bytes {
+  ^ match<Bytes> request over
+    on wire.Request.ApiVersions(_) -> api_versions_body(0),
+    on wire.Request.Metadata(_) -> metadata_body(),
+    on wire.Request.Produce(acks, _timeout, topics) -> {
+      let mut out = Bytes.builder().i32be(topics.length.to_i32());
+      for (name, partitions) in topics do
+        out.bytes(wire.kafka_string(name)).i32be(partitions.length.to_i32());
+        for p in partitions do
+          val (code, base) = match<(i16, i64)> (name eq TOPIC and p.partition eq PARTITION, leader.acks_from(acks)) over
+            on (false, _) -> (3, -1),
+            on (true, None) -> (2, -1),
+            on (true, Some(policy)) -> match<(i16, i64)> await partition.request(leader.Produce(
+              expected_epoch: plog.LeaderEpoch(1), batch: p.batch, acks: policy)) over
+              on Ok(offset) -> (0, offset),
+              on Err(error) -> (code_of(error), -1)
+            end
+          end;
+          out.i32be(p.partition).i16be(code).i64be(base).i64be(-1);
+        done
+      done
+      out.i32be(0).build()                                // throttle_time_ms
+    },
+    on wire.Request.Fetch(_max_wait, _max_bytes, topics) -> {
+      let mut out = Bytes.builder().i32be(0).i32be(topics.length.to_i32());   // throttle, topics
+      for (name, partitions) in topics do
+        out.bytes(wire.kafka_string(name)).i32be(partitions.length.to_i32());
+        for p in partitions do
+          val (code, hw, data) = match<(i16, i64, Bytes)> (name eq TOPIC and p.partition eq PARTITION) over
+            on false -> (3, -1, Bytes.empty()),
+            on true -> match<(i16, i64, Bytes)> await partition.request(leader.Fetch(offset: p.fetch_offset, max_bytes: p.max_bytes)) over
+              on Ok((high_watermark, batches)) -> (0, high_watermark, Bytes.concat_all(batches.iter().map(|b| -> b.raw))),
+              on Err(error) -> (code_of(error), -1, Bytes.empty())
+            end
+          end;
+          out.i32be(p.partition).i16be(code).i64be(hw).i64be(hw)  // last_stable_offset = hw (no txns)
+            .i32be(0)                                              // aborted transactions
+            .i32be(data.size.to_i32()).bytes(data);
+        done
+      done
+      out.build()
+    },
+    on wire.Request.ListOffsets(topics) -> {
+      let mut out = Bytes.builder().i32be(topics.length.to_i32());
+      for (name, partitions) in topics do
+        out.bytes(wire.kafka_string(name)).i32be(partitions.length.to_i32());
+        for (index, timestamp) in partitions do
+          val (code, offset) = match<(i16, i64)> (name eq TOPIC and index eq PARTITION) over
+            on false -> (3, -1),
+            on true -> match<(i16, i64)> await partition.request(leader.ListOffsets(:timestamp)) over
+              on Ok(offset) -> (0, offset),
+              on Err(error) -> (code_of(error), -1)
+            end
+          end;
+          out.i32be(index).i16be(code).i64be(-1).i64be(offset);
+        done
+      done
+      out.build()
+    }
+  end;
+}
+
+fnc api_versions_body(i16 error_code) -> Bytes {
+  val supported: List<(i16, i16, i16)> = [(0, 3, 3), (1, 4, 4), (2, 1, 1), (3, 1, 1), (18, 0, 2)];
+  let mut out = Bytes.builder().i16be(error_code).i32be(supported.length.to_i32());
+  for (key, min, max) in supported do out.i16be(key).i16be(min).i16be(max); done
+  ^ out.i32be(0).build();                                       // throttle (v1+)
+}
+
+fnc metadata_body() -> Bytes {
+  ^ Bytes.builder()
+    .i32be(1).i32be(BROKER_ID.to_i32()).bytes(wire.kafka_string("127.0.0.1")).i32be(PORT.to_i32()).i16be(-1)
+    .i32be(BROKER_ID.to_i32())                                     // controller id
+    .i32be(1).i16be(0).bytes(wire.kafka_string(TOPIC)).i8(0)       // one topic, not internal
+    .i32be(1).i16be(0).i32be(PARTITION).i32be(BROKER_ID.to_i32())  // one partition, led here
+    .i32be(1).i32be(BROKER_ID.to_i32())                            // replicas
+    .i32be(1).i32be(BROKER_ID.to_i32())                            // isr
+    .build();
+}

@@ -16,6 +16,18 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
+| Tip-of-spec Atto broker in `src/` (2026-12-26) | **TARGET_SOURCE / NOT_EXECUTED**: see [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md) |
+
+### Tip-of-spec source (TARGET SOURCE)
+
+`src/` holds a full broker written against the tip of [atto-spec](https://github.com/atto-lang/atto-spec) (`79303cef`). It includes TARGET constructs no compiler accepts yet:
+- magic-2 record batches and Kafka framing decoded with `packet {}` patterns;
+- a pure partition log;
+- a `serial actor` partition leader (prepare, durable append, commit, acks 0/1/-1, epoch fencing) and a follower;
+- group, transaction and KRaft coordinators;
+- a connection actor that pipelines requests but writes responses in order.
+
+It is **not** evidence of execution. The EXECUTED_PASS rows above are for `guest/`, which is unchanged. `src/partition/stdio_bridge.atto` is the tip twin of the executed stdio guest, and `tests/scenarios/kafka_tip_self_test.atto` replays that guest's own transcript.
 
 ## Architecture
 

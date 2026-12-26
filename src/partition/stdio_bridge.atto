@@ -1,0 +1,118 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The tip-of-spec counterpart of guest/kafka_partition_stdio.atto (the
+// executed lane, which stays untouched). Same line protocol, so the same
+// guest/kafka_partition_stdio.input must produce .expected:
+//
+//   READY on start
+//   APPEND\n<hex batch>   -> "<base offset>" then "APPENDED"
+//   RESET                 -> "OK"          (rewind the read cursor)
+//   NEXT                  -> "<hex batch>" or "END"
+//   EOF or anything else  -> stop
+//
+// Unlike the executed lane, batches are real magic-2 RecordBatches validated
+// by src/protocol/records.atto when they parse as one (the legacy lane also
+// accepts opaque hex payloads such as "616263"; so does this one, as Opaque).
+//
+// The protocol core is the pure `step` function; the actor only owns the
+// state. Constructs: sealed handle_state, pure step with typed match over
+// (mode, line), `stdio.in >> val line`, `<<` output, persistent lists.
+
+import stdio from std.io;
+import actors from std.actors;
+import ns text from std.text;
+import collections from std.collections;
+import records from +src/protocol/records;
+
+define pub enum Stored as
+  Batch(records.RecordBatch)
+  Opaque(string)                 // legacy lane payloads that are not record batches
+end
+
+define pub struct BridgeState as
+  collections.PersistentList<string> hex_log;
+  int read_index;
+  bool expecting_batch;
+  bool stopped;
+end
+
+pub fnc initial() -> BridgeState {
+  ^ BridgeState(hex_log: collections.PersistentList.empty(), read_index: 0, expecting_batch: false, stopped: false);
+}
+
+// One input line -> new state + output lines. Offsets are the log index,
+// assigned here and nowhere else.
+pub fnc step(BridgeState state, string line) -> (BridgeState, List<string>) {
+  ^ match<(BridgeState, List<string>)> (state.expecting_batch, line) over
+    on (true, hex) -> {
+      val offset = state.hex_log.length;
+      val stored = classify(hex);
+      val canonical = match<string> stored over
+        on Stored.Batch(batch) -> records.with_base_offset(batch, offset.to_i64()).raw.to_hex(),
+        on Stored.Opaque(raw) -> raw
+      end;
+      ^ (state with {hex_log: state.hex_log.push(canonical), expecting_batch: false},
+         [offset.to_string(), "APPENDED"]);
+    },
+    on (false, "APPEND") -> (state with {expecting_batch: true}, []),
+    on (false, "RESET") -> (state with {read_index: 0}, ["OK"]),
+    on (false, "NEXT") when state.read_index gte state.hex_log.length -> (state, ["END"]),
+    on (false, "NEXT") -> (state with {read_index: state.read_index + 1}, [state.hex_log.get(state.read_index).unwrap()]),
+    on (false, _) -> (state with {stopped: true}, [])
+  end;
+}
+
+fnc classify(string hex) -> Stored {
+  ^ match<Stored> Bytes.from_hex(hex) over
+    on Ok(bytes) -> match<Stored> records.decode_batch(bytes) over
+      on Ok(batch) -> Stored.Batch(batch),
+      on Err() -> Stored.Opaque(hex)
+    end,
+    on Err() -> Stored.Opaque(hex)
+  end;
+}
+
+// Replay a whole transcript; used by the self-test against guest/*.expected.
+pub fnc run(List<string> input) -> List<string> {
+  let mut state = initial();
+  let mut out = ["READY"];
+  for line in input do
+    val (next, lines) = step(state, line);
+    set state <- next;
+    out.extend(lines);
+    if state.stopped do break; fi
+  done
+  ^ out;
+}
+
+// --- actor + process entry ----------------------------------------------------------------
+
+define pub class Line implements actors.UnaryRequest<(List<string>, bool)> as   // output, stopped
+  const string text;
+end
+
+define pub serial actor StdioPartition receives Line as
+  state { let BridgeState bridge: initial(); }
+
+  receive(ActorMail<Line> mail) -> void using state.write {
+    val lines = self.handle_state(critical-write |mut s| -> {
+      val (next, out) = step(s.bridge, mail.value.text);
+      s.bridge = next;
+      (out, next.stopped)
+    });
+    mail.respond_with(lines).or_throw();
+  }
+end
+
+pub susp fnc main() -> int {
+  val partition = await spawn StdioPartition();
+  stdio.out << "READY";
+  loop {
+    val Option<string> line = (stdio.in.lines() >>).unwrap_or(None);
+    guard line.is_some() { break; }
+    val (lines, stopped) = await partition.request(Line(text: line.unwrap()));
+    for out in lines do stdio.out << out; done
+    if stopped do break; fi
+  }
+  terminate! partition;
+  ^ 0;
+}

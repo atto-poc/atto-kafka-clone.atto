@@ -1,10 +1,237 @@
-// DESIGN TARGET ONLY: NOT_COMPILED / NOT_EXECUTED.
-// All membership state is actor-owned. Generations fence late heartbeats,
-// assignment changes and stale OffsetCommit requests.
-// Durable offsets live in an internal compacted topic, not process memory.
-define serial actor GroupCoordinator as
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Consumer group coordinator. All membership state is actor-owned. The
+// generation fences late heartbeats, assignment changes and stale
+// OffsetCommit requests (docs/ARCHITECTURE.md invariant 6). Durable offsets
+// belong in an internal compacted topic; here they go through a pluggable
+// OffsetStore so the in-memory map is never the source of truth.
+//
+// Constructs: `define protocol` lifecycle typestate (language/actor-protocol-
+// typestate-v1.md), a pure transition function with exhaustive typed match,
+// newtypes, sealed handle_state, typed request/reply, `guard`, `with`.
+
+import actors from std.actors;
+import time from std.time;
+
+define pub newtype Generation(i32) where value gte 0; end
+define pub newtype MemberId(string) where value.length gte 1 and value.length lte 255; end
+
+define pub enum GroupPhase as
+  Empty
+  PreparingRebalance
+  CompletingRebalance
+  Stable
+  Dead
+end
+
+define pub protocol GroupProtocol as
+  initial Empty
+  state Empty as
+    on Join -> PreparingRebalance replies JoinAck
+  end
+  state PreparingRebalance as
+    on Join -> PreparingRebalance replies JoinAck
+    on RebalanceTimeout -> CompletingRebalance
+  end
+  state CompletingRebalance as
+    on Sync -> Stable replies Assignment
+    on Leave -> PreparingRebalance
+  end
+  state Stable as
+    on Heartbeat -> Stable replies HeartbeatAck
+    on Commit -> Stable replies CommitAck
+    on Join -> PreparingRebalance replies JoinAck
+    on Leave -> PreparingRebalance
+    on Expire -> PreparingRebalance
+  end
+  terminal state Dead
+end
+
+define pub enum GroupError as
+  IllegalGeneration(Generation, Generation)    // presented, current
+  UnknownMember(MemberId)
+  RebalanceInProgress
+  CoordinatorNotAvailable
+end
+
+define pub struct Member as
+  MemberId id;
+  Instant last_heartbeat;
+end
+
+define pub struct GroupView as
+  GroupPhase phase;
+  Generation generation;
+  Map<MemberId, Member> members;
+  Option<MemberId> leader;
+end
+
+// --- pure transitions -------------------------------------------------------------------
+// Everything the protocol allows is decided here; the actor only stores the
+// result. Each event that changes membership bumps the generation exactly once.
+
+define pub enum GroupEvent as
+  Join(MemberId, Instant)
+  Leave(MemberId)
+  RebalanceTimeout
+  Sync(MemberId, Generation)
+  Expire(Instant, Duration)        // now, session timeout
+end
+
+pub fnc step(GroupView view, GroupEvent event) -> Result<GroupView, GroupError> {
+  ^ match<Result<GroupView, GroupError>> (view.phase, event) over
+    on (GroupPhase.Dead, _) -> Err(GroupError.CoordinatorNotAvailable),
+    on (_, GroupEvent.Join(id, now)) -> Ok(view with {
+      phase: GroupPhase.PreparingRebalance,
+      members: view.members.with_entry(id => Member(:id, last_heartbeat: now)),
+      leader: view.leader.or(Some(id))
+    }),
+    on (GroupPhase.PreparingRebalance, GroupEvent.RebalanceTimeout) -> Ok(view with {
+      phase: if view.members.is_empty() then GroupPhase.Empty else GroupPhase.CompletingRebalance fi,
+      generation: Generation(view.generation.value + 1)
+    }),
+    on (GroupPhase.CompletingRebalance, GroupEvent.Sync(id, generation)) -> seq
+      let checked = fence(view, id, generation)?,
+      Ok(checked with {phase: GroupPhase.Stable})
+    ,
+    on (_, GroupEvent.Leave(id)) when view.members.contains_key(id) -> Ok(view with {
+      phase: GroupPhase.PreparingRebalance,
+      members: view.members.without(id),
+      leader: if view.leader eq Some(id) then view.members.without(id).keys().first() else view.leader fi
+    }),
+    on (_, GroupEvent.Leave(id)) -> Err(GroupError.UnknownMember(id)),
+    on (GroupPhase.Stable, GroupEvent.Expire(now, timeout)) -> seq
+      let alive = view.members.filter_values(|m| -> now - m.last_heartbeat lt timeout),
+      Ok(if alive.length eq view.members.length then view
+         else view with {phase: GroupPhase.PreparingRebalance, members: alive} fi)
+    ,
+    on (_, _) -> Err(GroupError.RebalanceInProgress)
+  end;
+}
+
+// Generation fencing shared by heartbeat, sync and commit.
+pub fnc fence(GroupView view, MemberId id, Generation presented) -> Result<GroupView, GroupError> {
+  guard view.members.contains_key(id) { return Err(GroupError.UnknownMember(id)); }
+  guard presented eq view.generation { return Err(GroupError.IllegalGeneration(presented, view.generation)); }
+  ^ Ok(view);
+}
+
+// --- offsets -------------------------------------------------------------------------------
+
+define pub struct OffsetKey as
+  string topic;
+  i32 partition;
+end
+
+define pub interface OffsetStore as
+  susp fnc commit(string group, OffsetKey key, i64 offset, Generation generation) -> Result<void, string>;
+  susp fnc load(string group) -> Result<Map<OffsetKey, i64>, string>;
+end
+
+// --- messages and actor ----------------------------------------------------------------------
+
+define pub class JoinGroup implements actors.UnaryRequest<Result<Generation, GroupError>> as
+  const MemberId member;
+end
+
+define pub class Heartbeat implements actors.UnaryRequest<Result<void, GroupError>> as
+  const MemberId member;
+  const Generation generation;
+end
+
+define pub class CommitOffset implements actors.UnaryRequest<Result<void, GroupError>> as
+  const MemberId member;
+  const Generation generation;
+  const OffsetKey key;
+  const i64 offset;
+end
+
+define pub class LeaveGroup implements actors.UnaryRequest<Result<void, GroupError>> as
+  const MemberId member;
+end
+
+define struct RebalanceDeadline as
+  Generation armed_at;
+end
+
+define pub serial actor GroupCoordinator implements GroupProtocol
+  receives JoinGroup | Heartbeat | CommitOffset | LeaveGroup | RebalanceDeadline as
+  init {
+    string group;
+    OffsetStore offsets;
+    Duration rebalance_timeout;
+  }
   state {
-    let u64 generation: 0;
-    let bool rebalancing: false;
+    let string group: "";
+    let OffsetStore offsets;
+    let Duration rebalance_timeout: 3s;
+    let GroupView view: GroupView(phase: GroupPhase.Empty, generation: Generation(0), members: {}, leader: None);
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> {
+      s.group = startup.group;
+      s.offsets = take! startup.offsets;
+      s.rebalance_timeout = startup.rebalance_timeout;
+    });
+  }
+
+  susp receive(ActorMail<JoinGroup | Heartbeat | CommitOffset | LeaveGroup | RebalanceDeadline> mail) -> void
+    using state.read, state.write {
+    do match<void> mail.value over
+      is JoinGroup as join -> {
+        val (result, arm) = self.apply_event(GroupEvent.Join(join.member, time.now()));
+        if arm.is_some() do actors.self_ref().send_after(arm.unwrap().0, arm.unwrap().1); fi
+        mail.respond_with(result.map(|view| -> view.generation)).or_throw();
+      }
+      is Heartbeat as beat -> {
+        mail.respond_with(self.handle_state(critical-write |mut s| -> {
+          val checked = fence(s.view, beat.member, beat.generation)?;
+          guard checked.phase eq GroupPhase.Stable { return Err(GroupError.RebalanceInProgress); }
+          s.view = checked with {members: checked.members.with_entry(
+            beat.member => Member(id: beat.member, last_heartbeat: time.now()))};
+          Ok(void)
+        })).or_throw();
+      }
+      is CommitOffset as commit -> {
+        // Fence first, then persist outside the guard, then reply.
+        val fenced = self.handle_state(critical-read |s| -> fence(s.view, commit.member, commit.generation)
+          .map(|_| -> (s.offsets.clone_ref(), s.group)));
+        do match<void> fenced over
+          on Err(error) -> { mail.respond_with(Err(error)).or_throw(); }
+          on Ok((store, group)) -> {
+            val stored = await store.commit(group, commit.key, commit.offset, commit.generation);
+            mail.respond_with(stored.map_err(|_| -> GroupError.CoordinatorNotAvailable)).or_throw();
+          }
+        end
+      }
+      is LeaveGroup as leave -> {
+        val (result, arm) = self.apply_event(GroupEvent.Leave(leave.member));
+        if arm.is_some() do actors.self_ref().send_after(arm.unwrap().0, arm.unwrap().1); fi
+        mail.respond_with(result.map(|_| -> void)).or_throw();
+      }
+      is RebalanceDeadline as deadline -> {
+        // A deadline armed in an older generation is stale; ignore it.
+        val current = self.handle_state(critical-read |s| -> s.view.generation);
+        if deadline.armed_at eq current do self.apply_event(GroupEvent.RebalanceTimeout); fi
+      }
+    end
+  }
+
+  // Applies one event; if it entered PreparingRebalance, also returns the
+  // delayed RebalanceDeadline to arm.
+  private fnc apply_event(GroupEvent event) -> (Result<GroupView, GroupError>, Option<(Duration, RebalanceDeadline)>)
+    using state.write {
+    ^ self.handle_state(critical-write |mut s| -> {
+      val result = step(s.view, event);
+      do match<void> result over
+        on Ok(next) -> { s.view = next; }
+        on Err(_) -> {}
+      end
+      val arm = if s.view.phase eq GroupPhase.PreparingRebalance
+        then Some((s.rebalance_timeout, RebalanceDeadline(armed_at: s.view.generation)))
+        else None fi;
+      (result, arm)
+    });
   }
 end
