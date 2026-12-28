@@ -217,7 +217,12 @@ public final class KafkaWireTest {
         malformedCount[60] = 2;
         recalcCrc(malformedCount);
         bad(() -> KafkaWire.parseBatches(malformedCount), "CRC-valid record count mismatch");
-        // Compaction retains the original last offset, even if the tail is removed.
+byte[] inflatedLastOffset = batch.clone();
+        inflatedLastOffset[26] = 3; // header lastOffsetDelta=3, sole record offsetDelta=0
+        recalcCrc(inflatedLastOffset);
+        bad(() -> KafkaRequests.produceV3(produceBody(inflatedLastOffset)),
+                "CRC-valid phantom final record offset must be rejected at Produce admission");
+// Compaction retains the original last offset, even if the tail is removed.
         byte[] compactedTail = batch.clone();
         ByteBuffer.wrap(compactedTail).order(ByteOrder.BIG_ENDIAN).putInt(23, 3);
         recalcCrc(compactedTail);

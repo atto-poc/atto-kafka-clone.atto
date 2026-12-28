@@ -49,6 +49,9 @@ public final class KafkaRecords {
             if (record.remaining() != 0) throw new KafkaWire.Malformed("record length mismatch");
             c.pos = recordEnd;
         }
+        // Stored/Fetch batches may retain a larger lastOffsetDelta after
+        // compaction (including empty batches); do not reject them here.
+        // Produce admission enforces contiguity via KafkaWire.parseProduceBatches.
         if (c.remaining() != 0) throw new KafkaWire.Malformed("trailing record data");
     }
 
