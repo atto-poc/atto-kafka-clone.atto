@@ -172,7 +172,8 @@ public final class KafkaWire {
             short producerEpoch = header.getShort();
             int baseSequence = header.getInt();
             int recordCount = header.getInt();
-            if (base < 0 || delta < 0 || recordCount < 0 || recordCount > 100_000
+            if (base < 0 || delta < 0 || base > Long.MAX_VALUE - (long) delta
+                    || recordCount < 0 || recordCount > 100_000
                     || (recordCount > 0 && delta < recordCount - 1)
                     || (attributes & 0x7) > 4) {
                 throw new Malformed("invalid batch metadata");
@@ -189,6 +190,25 @@ public final class KafkaWire {
             pos += batchSize;
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Client Produce admission for this uncompressed append-only profile.
+     * Stored/Fetch batches may retain original offsets after compaction,
+     * including an empty batch. Do not apply this stricter rule to them.
+     * The shared record parser already enforces strictly increasing deltas;
+     * count == lastOffsetDelta + 1 therefore implies contiguous deltas 0..n-1.
+     */
+    public static List<Batch> parseProduceBatches(byte[] bytes) throws Malformed {
+        List<Batch> batches = parseBatches(bytes);
+        for (Batch batch : batches) {
+            if ((batch.attributes() & 0x7) != 0)
+                throw new Malformed("compressed records not yet supported");
+            if (batch.recordCount() == 0
+                    || (long) batch.recordCount() != (long) batch.lastOffsetDelta() + 1L)
+                throw new Malformed("noncontiguous Produce record offsets");
+        }
+        return batches;
     }
 
     public record Batch(long baseOffset, int lastOffsetDelta, int leaderEpoch, int attributes,

@@ -1,0 +1,242 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Kafka magic-2 record batches, decoded with typed binary patterns
+// (spec/27-aot-overloads-nested-and-binary-patterns.md §3, §3.1).
+//
+// Same acceptance rules as bridge/KafkaRecords.java (the executed host
+// validator): uncompressed only, record attributes 0, strictly increasing
+// offset deltas bounded by lastOffsetDelta, canonical zigzag varints (no
+// overlong encodings), bounded key/value/header lengths, exact consumption.
+// CRC32C covers the bytes from `attributes` (batch offset 21) to the end.
+//
+// Every length is checked before a read. A malformed batch is a typed
+// RecordError, never an out-of-bounds read, an attacker-sized allocation or a
+// panic. Decimal byte literals only: the portable lexer has no 0x literals.
+
+import checksum from std.checksum;
+import ns text from std.text;
+
+define pub const MAX_FRAME: int = 8 * 1024 * 1024;
+define pub const MAX_RECORDS: int = 100000;
+define pub const MAX_HEADERS: int = 128;
+define pub const MAX_HEADER_NAME: int = 1024;
+define pub const BATCH_HEADER_SIZE: int = 61;
+
+define pub enum RecordError as
+  Truncated(string)
+  BadMagic(i8)
+  BadLength(i32)
+  CrcMismatch(u32, u32)          // stored, computed
+  Unsupported(string)
+  Unordered(int, int)            // previous delta, this delta
+  VarintOverflow
+  NoncanonicalVarint
+  Trailing(int)
+end
+
+define pub struct Record as
+  i64 offset;                    // absolute: base offset + delta
+  i64 timestamp;
+  Option<Bytes> key;
+  Option<Bytes> value;
+  List<(string, Option<Bytes>)> headers;
+end
+
+define pub struct BatchHeader as
+  i64 base_offset;
+  i32 partition_leader_epoch;
+  i32 last_offset_delta;
+  i64 first_timestamp;
+  i64 max_timestamp;
+  i64 producer_id;
+  i16 producer_epoch;
+  i32 base_sequence;
+  i32 records_count;
+end
+
+define pub struct RecordBatch as
+  BatchHeader header;
+  List<Record> records;
+  Bytes raw;                     // canonical bytes, base offset as received
+end
+
+// --- batch header -----------------------------------------------------------------------
+
+pub fnc decode_batch(Bytes input) -> Result<RecordBatch, RecordError> {
+  return match<Result<RecordBatch, RecordError>> input over
+    on packet {
+      base_offset: i64be,
+      batch_length: i32be,
+      body: bytes[batch_length],
+      ..rest
+    } when batch_length gte 49 and batch_length lte MAX_FRAME -> {
+      guard rest.size eq 0 { return Err(RecordError.Trailing(rest.size)); }
+      ^ decode_body(base_offset, body, input);
+    },
+    on packet { base_offset: i64be, batch_length: i32be, ..rest } -> Err(RecordError.BadLength(batch_length)),
+    on _ -> Err(RecordError.Truncated("batch header"))
+  end;
+}
+
+fnc decode_body(i64 base_offset, ByteView body, Bytes whole) -> Result<RecordBatch, RecordError> {
+  return match<Result<RecordBatch, RecordError>> body over
+    on packet {
+      partition_leader_epoch: i32be,
+      magic: i8,
+      crc: u32be,
+      attributes: i16be,
+      last_offset_delta: i32be,
+      first_timestamp: i64be,
+      max_timestamp: i64be,
+      producer_id: i64be,
+      producer_epoch: i16be,
+      base_sequence: i32be,
+      records_count: i32be,
+      ..records
+    } when magic eq 2 -> {
+      // CRC32C over attributes..end == body bytes from offset 9 (epoch 4 + magic 1 + crc 4).
+      val computed = checksum.crc32c(body.slice_from(9));
+      guard computed eq crc { return Err(RecordError.CrcMismatch(crc, computed)); }
+      guard attributes eq 0 { return Err(RecordError.Unsupported("compressed or transactional batch")); }
+      guard records_count gte 0 and records_count lte MAX_RECORDS and last_offset_delta gte 0 {
+        return Err(RecordError.Unsupported("record count bounds"));
+      }
+      val header = BatchHeader(
+        :base_offset, :partition_leader_epoch, :last_offset_delta, :first_timestamp,
+        :max_timestamp, :producer_id, :producer_epoch, :base_sequence, :records_count
+      );
+      val decoded = decode_records(header, records)?;
+      ^ Ok(RecordBatch(:header, records: decoded, raw: whole));
+    },
+    on packet { partition_leader_epoch: i32be, magic: i8, ..rest } -> Err(RecordError.BadMagic(magic)),
+    on _ -> Err(RecordError.Truncated("batch body"))
+  end;
+}
+
+// --- records ----------------------------------------------------------------------------------
+
+fnc decode_records(BatchHeader header, ByteView input) -> Result<List<Record>, RecordError> {
+  let mut cursor = input;
+  let mut out = List<Record>.empty();
+  let mut last_delta = -1;
+  for _ in 0..header.records_count do
+    val (length, after_length) = varint(cursor)?;
+    guard length gte 0 and length lte after_length.size {
+      return Err(RecordError.Truncated("record"));
+    }
+    val record = decode_record(header, after_length.slice(0, length), last_delta)?;
+    set last_delta <- (record.offset - header.base_offset).to_int();
+    out.push(record);
+    set cursor <- after_length.slice_from(length);
+  done
+  guard cursor.size eq 0 { return Err(RecordError.Trailing(cursor.size)); }
+  ^ Ok(out);
+}
+
+fnc decode_record(BatchHeader header, ByteView view, int last_delta) -> Result<Record, RecordError> {
+  val (attributes, v1) = match<Result<(u8, ByteView), RecordError>> view over
+    on bytes[a | rest] -> Ok((a, rest)),
+    on _ -> Err(RecordError.Truncated("record attributes"))
+  end?;
+  guard attributes eq 0 { return Err(RecordError.Unsupported("record attributes")); }
+  val (timestamp_delta, v2) = varlong(v1)?;
+  val (offset_delta, v3) = varint(v2)?;
+  guard offset_delta gt last_delta and offset_delta lte header.last_offset_delta {
+    return Err(RecordError.Unordered(last_delta, offset_delta));
+  }
+  val (key, v4) = nullable_bytes(v3, MAX_FRAME)?;
+  val (value, v5) = nullable_bytes(v4, MAX_FRAME)?;
+  val (header_count, v6) = varint(v5)?;
+  guard header_count gte 0 and header_count lte MAX_HEADERS {
+    return Err(RecordError.Unsupported("record header count"));
+  }
+  let mut cursor = v6;
+  let mut headers = List<(string, Option<Bytes>)>.empty();
+  for _ in 0..header_count do
+    val (name, after_name) = nullable_bytes(cursor, MAX_HEADER_NAME)?;
+    guard name.is_some() { return Err(RecordError.Unsupported("null header name")); }
+    val (header_value, after_value) = nullable_bytes(after_name, MAX_FRAME)?;
+    val name_text = text.utf8(name.unwrap()).map_err(|_| -> RecordError.Unsupported("header name is not UTF-8"))?;
+    headers.push((name_text, header_value));
+    set cursor <- after_value;
+  done
+  guard cursor.size eq 0 { return Err(RecordError.Trailing(cursor.size)); }
+  ^ Ok(Record(
+    offset: header.base_offset + offset_delta.to_i64(),
+    timestamp: header.first_timestamp + timestamp_delta,
+    :key, :value, :headers
+  ));
+}
+
+// Length-prefixed (zigzag varint) bytes; -1 is null.
+fnc nullable_bytes(ByteView view, int max) -> Result<(Option<Bytes>, ByteView), RecordError> {
+  val (length, rest) = varint(view)?;
+  ^ match<Result<(Option<Bytes>, ByteView), RecordError>> length over
+    on -1 -> Ok((None, rest)),
+    on n when n gte 0 and n lte max and n lte rest.size -> Ok((Some(copy! rest.slice(0, n)), rest.slice_from(n))),
+    on _ -> Err(RecordError.Truncated("length-prefixed field"))
+  end;
+}
+
+// --- canonical zigzag varints ------------------------------------------------------------------
+// Head/tail byte-sequence patterns consume one byte at a time; at most 5 bytes
+// for an int, 10 for a long. A zero continuation byte after the first is an
+// overlong (noncanonical) encoding and is rejected, as in the Java validator.
+
+pub fnc varint(ByteView view) -> Result<(int, ByteView), RecordError> {
+  let mut raw = 0;
+  let mut cursor = view;
+  for i in 0..5 do
+    val (b, rest) = match<Result<(u8, ByteView), RecordError>> cursor over
+      on bytes[b | rest] -> Ok((b, rest)),
+      on _ -> Err(RecordError.Truncated("varint"))
+    end?;
+    if i eq 4 and (b & 240) neq 0 do ^ Err(RecordError.VarintOverflow); fi
+    set raw <- raw | ((b & 127).to_int() <<< (7 * i));
+    if (b & 128) eq 0 do
+      if i gt 0 and b eq 0 do ^ Err(RecordError.NoncanonicalVarint); fi
+      val narrowed = raw.wrap_to_i32();        // explicit: wrapping is never implicit
+      ^ Ok(((narrowed >>> 1) ^^ -(narrowed & 1), rest));
+    fi
+    set cursor <- rest;
+  done
+  ^ Err(RecordError.Truncated("unterminated varint"));
+}
+
+pub fnc varlong(ByteView view) -> Result<(i64, ByteView), RecordError> {
+  let mut raw: u64 = 0;
+  let mut cursor = view;
+  for i in 0..10 do
+    val (b, rest) = match<Result<(u8, ByteView), RecordError>> cursor over
+      on bytes[b | rest] -> Ok((b, rest)),
+      on _ -> Err(RecordError.Truncated("varlong"))
+    end?;
+    if i eq 9 and (b & 254) neq 0 do ^ Err(RecordError.VarintOverflow); fi
+    set raw <- raw | ((b & 127).to_u64() <<< (7 * i));
+    if (b & 128) eq 0 do
+      if i gt 0 and b eq 0 do ^ Err(RecordError.NoncanonicalVarint); fi
+      val magnitude = (raw >>> 1).to_i64_bits();
+      ^ Ok((if (raw & 1) eq 0 then magnitude else -magnitude - 1 fi, rest));
+    fi
+    set cursor <- rest;
+  done
+  ^ Err(RecordError.Truncated("unterminated varlong"));
+}
+
+// --- offset rewrite -----------------------------------------------------------------------------
+// The partition leader, not the client or the TCP layer, assigns offsets: it
+// rewrites base_offset in the canonical bytes. The CRC does not cover the
+// first 21 bytes, so rewriting base_offset keeps the batch valid.
+
+pub fnc with_base_offset(RecordBatch batch, i64 base) -> RecordBatch {
+  val rewritten = batch.raw.with_i64be(0, base);
+  ^ RecordBatch(
+    header: batch.header with {base_offset: base},
+    records: batch.records.iter()
+      .map(|r| -> r with {offset: base + (r.offset - batch.header.base_offset)})
+      .collect(max_items = MAX_RECORDS),
+    raw: rewritten
+  );
+}
+
+mtd (self: RecordBatch) last_offset() -> i64 :: self.header.base_offset + self.header.last_offset_delta.to_i64() end
+mtd (self: RecordBatch) size_bytes() -> int :: self.raw.size end

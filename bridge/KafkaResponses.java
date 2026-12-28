@@ -42,6 +42,34 @@ public final class KafkaResponses {
         return out.toByteArray();
     }
 
+    /** Metadata v1 adds nullable broker rack, controller ID and is_internal flag. */
+    public static byte[] metadataV1(String topic, int partition, String host,
+                                    int port, int nodeId) throws KafkaWire.Malformed {
+        if (topic == null || topic.isEmpty() || topic.length() > 249 || partition < 0
+                || port < 1 || port > 65535 || nodeId < 0)
+            throw new KafkaWire.Malformed("invalid metadata declaration");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        KafkaWire.putI32(out, 1); // broker count
+        KafkaWire.putI32(out, nodeId);
+        str(out, host);
+        KafkaWire.putI32(out, port);
+        KafkaWire.putI16(out, -1); // nullable rack
+        KafkaWire.putI32(out, nodeId); // controller ID
+        KafkaWire.putI32(out, 1); // topic count
+        KafkaWire.putI16(out, 0); // topic error
+        str(out, topic);
+        out.write(0); // is_internal = false
+        KafkaWire.putI32(out, 1); // partition count
+        KafkaWire.putI16(out, 0); // partition error
+        KafkaWire.putI32(out, partition);
+        KafkaWire.putI32(out, nodeId); // leader
+        KafkaWire.putI32(out, 1); // replicas
+        KafkaWire.putI32(out, nodeId);
+        KafkaWire.putI32(out, 1); // ISR
+        KafkaWire.putI32(out, nodeId);
+        return out.toByteArray();
+    }
+
     public static byte[] produceV3(String topic, int partition, short error,
                                    long assignedBaseOffset, long logAppendTimeMs)
             throws KafkaWire.Malformed {
