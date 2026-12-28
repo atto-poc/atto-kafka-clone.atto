@@ -1,0 +1,64 @@
+use namespace guest;
+
+// Native Atto asynchronous TCP frame-length preflight, NOT a Kafka server.
+// This deliberately uses only awaitable NIO operations; no blocking stdin,
+// thread offload, host-owned offsets, or Kafka success responses.
+// Loopback port 19093 is reserved for an opt-in compiler-backed smoke.
+// Each connection is affine-owned by this task; it never crosses actor mail.
+// The frame body is intentionally NOT processed until typed actor, async
+// storage, and authenticated protocol support are compiled and verified.
+pub async routine main(): void {
+  val listener = await network.listen_async("127.0.0.1", 19093);
+  val socket = await listener.accept_async();
+  let mut List<int> length_bytes = [];
+
+  // TCP can fragment a four-byte big-endian frame length into four reads.
+  // An EOF, malformed length or cancellation must never issue a Kafka ACK.
+  loop {
+    val int remaining = 4 - length_bytes.size;
+    val chunk = await socket.read_bytes_async(remaining);
+    // A backend must never return more bytes than the stated maximum.
+    // Deny an invalid completion instead of overflowing the frame prefix.
+    if chunk.size > remaining; do
+      await socket.close_async();
+      await listener.close_async();
+      return;
+    fi
+    if chunk.size == 0; do
+      await socket.close_async();
+      await listener.close_async();
+      return;
+    fi
+    for (let int i = 0; i < chunk.size; i = i + 1) {
+      val int octet = chunk[i];
+      if octet < 0 || octet > 255; do
+        await socket.close_async();
+        await listener.close_async();
+        return;
+      fi
+      length_bytes.add(octet);
+    }
+
+    if length_bytes.size == 4; do
+      // Reject negative/surprising large lengths without 32-bit overflow.
+      // Only a bounded 8..32768-byte guest frame could be admitted later.
+      if length_bytes[0] != 0 || length_bytes[1] != 0; do
+        await socket.close_async();
+        await listener.close_async();
+        return;
+      fi
+      val int frame_length = length_bytes[2] * 256 + length_bytes[3];
+      if frame_length < 8 || frame_length > 32768; do
+        await socket.close_async();
+        await listener.close_async();
+        return;
+      fi
+
+      // A valid length is NOT a valid Kafka API request or a durable write.
+      // No response is sent: no fake broker success and no host log mutation.
+      await socket.close_async();
+      await listener.close_async();
+      return;
+    fi
+  }
+}
