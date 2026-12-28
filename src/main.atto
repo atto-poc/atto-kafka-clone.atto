@@ -1,0 +1,25 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Broker entry point: one supervised broker on 127.0.0.1:19092 with the
+// single-topic, single-partition, consumer-only profile. EPHEMERAL storage
+// (same scope as guest/): no segments, fsync or restart recovery yet.
+//
+// The executed lanes are unchanged: guest/*.atto and tests/native/*.atto are
+// pinned by CI blob hashes. src/partition/stdio_bridge.atto is the tip
+// counterpart of guest/kafka_partition_stdio.atto.
+
+import stdio from std.io;
+import signals from std.process.signals;
+import broker from +src/broker;
+
+#![permissions(net.listen("127.0.0.1:19092"))]
+
+pub susp fnc main() -> int {
+  val supervisor = await spawn broker.BrokerSupervisor();
+  defer || -> { terminate! supervisor; };
+  stdio.out << "atto-kafka listening on 127.0.0.1:${broker.PORT}";
+  // Run until SIGINT/SIGTERM; termination drains children before reclaim
+  // (docs/ARCHITECTURE.md invariant 7).
+  val signal = await signals.first_of([#sigint, #sigterm]);
+  stdio.err << "atto-kafka: stopping on ${signal}";
+  ^ 0;
+}

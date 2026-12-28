@@ -16,6 +16,18 @@ An AttoLang-first implementation of a Kafka-compatible partitioned event log, de
 | KRaft metadata quorum | NOT_IMPLEMENTED |
 | Replica ISR/leader fencing | NOT_IMPLEMENTED |
 | Transactions/security/compaction | NOT_IMPLEMENTED |
+| Tip-of-spec Atto broker in `src/` (2026-12-26) | **TARGET_SOURCE / NOT_EXECUTED**: see [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md) |
+
+### Tip-of-spec source (TARGET SOURCE)
+
+`src/` holds a full broker written against the tip of [atto-spec](https://github.com/atto-lang/atto-spec) (`79303cef`). It includes TARGET constructs no compiler accepts yet:
+- magic-2 record batches and Kafka framing decoded with `packet {}` patterns;
+- a pure partition log;
+- a `serial actor` partition leader (prepare, durable append, commit, acks 0/1/-1, epoch fencing) and a follower;
+- group, transaction and KRaft coordinators;
+- a connection actor that pipelines requests but writes responses in order.
+
+It is **not** evidence of execution. The EXECUTED_PASS rows above are for `guest/`, which is unchanged. `src/partition/stdio_bridge.atto` is the tip twin of the executed stdio guest, and `tests/scenarios/kafka_tip_self_test.atto` replays that guest's own transcript.
 
 ## Architecture
 
@@ -85,3 +97,60 @@ bash scripts/test-official-kafka-clients-real-atto.sh "$compiler" 19092 128
 
 A compiler build, actor fixture, or TCP protocol failure is an explicit
 failure. The test-only Java guest double is never substituted for real Atto.
+
+<!-- atto-poc-roadmap-v1 -->
+## Implementation roadmap
+
+This is proposed work, not new verification evidence. Preserve existing holds and acceptance gates.
+
+**First executable demonstration:** Extend existing verified client fixtures toward durable partition writes and restart recovery.
+
+### Architecture
+- partition log
+- broker protocol adapter
+- group coordinator
+- storage
+- metadata quorum
+
+Keep state in explicit owners; use typed operations and bounded queues, with deterministic fixtures before real I/O.
+
+### Milestones
+1. Define state, operations, errors and a reference oracle; create an Atto package and runnable entry point if absent.
+2. Implement the listed components and compare the demo with the oracle.
+3. Add applicable actor isolation, cancellation, resource limits, and negative cases for invalid input, overload and duplicates.
+4. Add applicable persistence and transport; test interruption, recovery, and deterministic replay.
+5. Check the invariant below via property tests and bounded model checking/SMT where practical; document assumptions and counterexamples.
+6. Qualify real guest execution and benchmark fixed workloads (throughput, p50/p95/p99 latency, peak memory, allocations).
+
+### Acceptance criteria
+- Committed offsets monotonic; acknowledged durability only with executed persistence evidence.
+- Distinguish planned, implemented, and executed behavior; do not claim production readiness.
+- Qualify applicable Java, Rust, LLVM, Forge, Cranelift, .NET, WASM and JS separately; AOT and zero-guest-GC where supported. Record source/compiler SHA, command, runner and outcome; zero-step CI is NOT_EXECUTED and host-only tests do not certify guests.
+- Keep negative tests, formal assumptions and reproducible fixtures. Report compiler/runtime/library gaps upstream.
+
+Suggested layout: `src/` domain and adapters; `tests/` fixtures; `formal/` models; `bench/` workloads; `docs/` evidence. See [Atto specification](https://github.com/atto-lang/atto-spec) and [POC conformance](https://github.com/atto-poc/atto-poc-conformance).
+<!-- /atto-poc-roadmap-v1 -->
+
+<!-- atto-poc-implementation-v2 -->
+## Detailed implementation design (proposed)
+
+### Components and ownership
+Partition actor, append log, offset index, group coordinator, protocol adapter. Typed message contracts, explicit owners, bounded buffers.
+
+### Algorithm and implementation order
+Preserve existing staged Kafka compatibility gates. Prioritize Atto-owned durable segment append and recovery before quorum or exactly-once claims; use length/checksum-framed records and acknowledge according to documented fsync policy. Then implement group offsets and rebalance.
+
+### Executable acceptance workload
+Run pinned official Java clients against real guest; append binary payloads, restart, verify offsets/headers, reject truncated records and compare committed prefix; separately test group rebalance.
+
+### Formal obligations
+Check monotonic offsets, acknowledged prefix durability under specified fsync/crash model and fenced group generations. Document assumptions, bounds, solver and counterexamples; model results do not certify compiled guests.
+
+### Benchmark
+Producer/consumer throughput, fsync p99, disk bytes, lag and rebalance latency. Pin workload, source/compiler SHA, environment and actual runner; report raw samples, allocation and peak memory.
+
+### Delivery gates
+- Deterministic Atto fixture and independent oracle; negative cases.
+- Execute real guest, then add persistence/transport and interruption tests as applicable.
+- Formal checks and applicable backend parity; AOT/zero-guest-GC require evidence. Host-only and zero-step CI are not executed guest evidence.
+<!-- /atto-poc-implementation-v2 -->

@@ -37,9 +37,12 @@ public final class KafkaJavaReferenceServerTest {
         return parsed;
     }
     private static byte[] produce(byte[] batch) {
+        return produce(batch, null, 1);
+    }
+    private static byte[] produce(byte[] batch, String tx, int acks) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        KafkaWire.putI16(out, -1);
-        KafkaWire.putI16(out, 1);
+        if (tx == null) KafkaWire.putI16(out, -1); else string(out, tx);
+        KafkaWire.putI16(out, acks);
         KafkaWire.putI32(out, 1_000);
         KafkaWire.putI32(out, 1);
         string(out, "events");
@@ -48,6 +51,20 @@ public final class KafkaJavaReferenceServerTest {
         KafkaWire.putI32(out, batch.length);
         out.writeBytes(batch);
         return out.toByteArray();
+    }
+    private static void rejected(int port, int key, int version, byte[] body) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(3000);
+            socket.getOutputStream().write(request(key, version, 900, body));
+            socket.getOutputStream().flush();
+            try {
+                ok(socket.getInputStream().read() == -1, "unsupported mode closes without response");
+            } catch (java.net.SocketTimeoutException timeout) {
+                throw new AssertionError("timeout is not rejection", timeout);
+            } catch (java.net.SocketException reset) {
+                checks++;
+            }
+        }
     }
     private static byte[] fetch(long offset) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -157,6 +174,25 @@ public final class KafkaJavaReferenceServerTest {
                     && f3.arrayCount(128) == 0 && f3.nullableBytes(65_536) == null,
                     "offset equals exclusive high watermark");
             f3.atEnd();
+            rejected(server.localPort(), 1, 4, fetch(3));
+            rejected(server.localPort(), 1, 4, fetch(Long.MAX_VALUE));
+            ok(call(consumer, 1, 4, 112, fetch(2)) != null, "exclusive watermark remains a valid empty fetch");
+
+            byte[] replicaQuery = offsets(-1);
+            java.nio.ByteBuffer.wrap(replicaQuery).putInt(0, 0);
+            rejected(server.localPort(), 2, 1, replicaQuery);
+            // Unsupported semantic modes must be rejected before log mutation.
+            rejected(server.localPort(), 0, 3, produce(original, "tx", 1));
+            rejected(server.localPort(), 0, 3, produce(original, null, -1));
+            byte[] committed = fetch(0);
+            committed[16] = 1;
+            rejected(server.localPort(), 1, 4, committed);
+            KafkaWire.Cursor unchanged = new KafkaWire.Cursor(body(call(consumer, 2, 1, 111, offsets(-1))));
+            ok(unchanged.arrayCount(1) == 1 && "events".equals(unchanged.legacyString(false, 249))
+                    && unchanged.arrayCount(1) == 1 && unchanged.i32() == 0 && unchanged.i16() == 0,
+                    "healthy offset query after rejected modes");
+            ok(unchanged.i64() == -1 && unchanged.i64() == 2, "no unsupported request changed the log");
+            unchanged.atEnd();
 
             // An invalid control packet must close only its own connection.
             try (Socket malformed = new Socket("127.0.0.1", server.localPort())) {
@@ -168,6 +204,26 @@ public final class KafkaJavaReferenceServerTest {
             ByteBuffer later = call(consumer, 1, 4, 107, fetch(1));
             ok(later != null, "malformed client does not poison healthy clients");
             ok(server.localPort() > 0, "loopback ephemeral port");
+        }
+        // Explicit shutdown must retire connected workers, even when a client
+        // has sent only the beginning of its next frame.
+        try (KafkaJavaReferenceServer server = KafkaJavaReferenceServer.start(0);
+             Socket idle = new Socket("127.0.0.1", server.localPort());
+             Socket partial = new Socket("127.0.0.1", server.localPort())) {
+            idle.setSoTimeout(3000);
+            partial.setSoTimeout(3000);
+            ok(call(idle, 18, 0, 201, new byte[0]).getShort() == 0, "idle client admitted");
+            ok(call(partial, 18, 0, 202, new byte[0]).getShort() == 0, "partial client admitted");
+            partial.getOutputStream().write(new byte[]{0, 0, 0, 20, 0});
+            partial.getOutputStream().flush();
+            server.close();
+            for (Socket peer : List.of(idle, partial)) {
+                try { ok(peer.getInputStream().read() == -1, "shutdown retires live peer"); }
+                catch (java.net.SocketTimeoutException timeout) {
+                    throw new AssertionError("shutdown leaked a connected socket", timeout);
+                } catch (java.net.SocketException reset) { checks++; }
+            }
+            server.close(); // repeat close is safe
         }
         System.out.println("KAFKA_JAVA_TCP_REFERENCE=PASS checks=" + checks
                 + " DURABILITY=NONE ATTO_GUEST=NOT_EXECUTED");

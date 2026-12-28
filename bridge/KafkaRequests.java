@@ -73,10 +73,7 @@ public final class KafkaRequests {
                 byte[] records = c.nullableBytes(KafkaWire.MAX_FRAME);
                 if (records == null || records.length == 0)
                     throw new KafkaWire.Malformed("no record batches");
-                for (KafkaWire.Batch batch : KafkaWire.parseBatches(records)) {
-                    if ((batch.attributes() & 0x7) != 0)
-                        throw new KafkaWire.Malformed("compressed records not yet supported");
-                }
+                KafkaWire.parseProduceBatches(records);
                 parts.add(new ProducedPartition(topic, partition, records));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS)
                     throw new KafkaWire.Malformed("total partition count exceeds cap");
@@ -123,7 +120,7 @@ public final class KafkaRequests {
     public static ListOffsets listOffsetsV1(byte[] body) throws KafkaWire.Malformed {
         KafkaWire.Cursor c = new KafkaWire.Cursor(body);
         int replicaId = c.i32();
-        if (replicaId < -1) throw new KafkaWire.Malformed("invalid replica");
+        if (replicaId != -1) throw new KafkaWire.Malformed("only consumer ListOffsets supported");
         int nTopics = c.arrayCount(KafkaWire.MAX_TOPICS);
         List<OffsetQuery> parts = new ArrayList<>();
         Set<String> seen = new HashSet<>();

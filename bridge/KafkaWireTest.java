@@ -181,22 +181,73 @@ public final class KafkaWireTest {
         System.arraycopy(batch, 0, two, 0, batch.length);
         System.arraycopy(batch, 0, two, batch.length, batch.length);
         ok(KafkaWire.parseBatches(two).size() == 2, "concatenated batches");
+        byte[] overflowOffset = batch.clone();
+        ByteBuffer.wrap(overflowOffset).order(ByteOrder.BIG_ENDIAN).putLong(0, Long.MAX_VALUE);
+        ByteBuffer.wrap(overflowOffset).order(ByteOrder.BIG_ENDIAN).putInt(23, 1);
+        recalcCrc(overflowOffset);
+        bad(() -> KafkaWire.parseBatches(overflowOffset), "CRC-valid batch offset overflow");
+        byte[] maxOffset = batch.clone();
+        ByteBuffer.wrap(maxOffset).order(ByteOrder.BIG_ENDIAN).putLong(0, Long.MAX_VALUE);
+        ok(KafkaWire.parseBatches(maxOffset).get(0).baseOffset() == Long.MAX_VALUE,
+                "maximum non-overflowing batch base offset");
         byte[] corrupt = batch.clone(); corrupt[corrupt.length - 2] ^= 1;
         bad(() -> KafkaWire.parseBatches(corrupt), "CRC32C corruption");
         byte[] malformedRecord = batch.clone();
         malformedRecord[66] = 6; // valueLength 3, but only one byte is present
         recalcCrc(malformedRecord);
         bad(() -> KafkaWire.parseBatches(malformedRecord), "CRC-valid malformed record still rejected");
+        // A first record cannot borrow bytes from the next record's region.
+        // Both records have valid local shapes when separately framed.
+        byte[] adjacent = new byte[]{14, 0, 0, 0, 1, 2, 65, 0,
+                                     14, 0, 0, 2, 1, 2, 66, 0};
+        KafkaRecords.validateUncompressed(adjacent, 0, adjacent.length, 2, 1);
+        ok(true, "two independent record regions admitted");
+        byte[] crossing = adjacent.clone();
+        crossing[0] = 10; // declare five body bytes; value/header lie beyond boundary
+        bad(() -> KafkaRecords.validateUncompressed(crossing, 0, crossing.length, 2, 1),
+                "record cannot read bytes of adjacent region");
+        byte[] zeroBody = adjacent.clone(); zeroBody[0] = 0;
+        bad(() -> KafkaRecords.validateUncompressed(zeroBody, 0, zeroBody.length, 2, 1),
+                "empty record cannot borrow adjacent bytes");
+        bad(() -> KafkaRecords.validateUncompressed(new byte[0], 0, 0, -1, 0),
+                "negative count rejected at public validator");
+        bad(() -> KafkaRecords.validateUncompressed(new byte[0], 0, 0, 0, -1),
+                "negative delta rejected at public validator");
         byte[] malformedCount = batch.clone();
         malformedCount[60] = 2;
         recalcCrc(malformedCount);
         bad(() -> KafkaWire.parseBatches(malformedCount), "CRC-valid record count mismatch");
-        byte[] inflatedLastOffset = batch.clone();
+byte[] inflatedLastOffset = batch.clone();
         inflatedLastOffset[26] = 3; // header lastOffsetDelta=3, sole record offsetDelta=0
         recalcCrc(inflatedLastOffset);
-        bad(() -> KafkaWire.parseBatches(inflatedLastOffset),
-                "CRC-valid phantom final record offset must be rejected");
-
+        bad(() -> KafkaRequests.produceV3(produceBody(inflatedLastOffset)),
+                "CRC-valid phantom final record offset must be rejected at Produce admission");
+// Compaction retains the original last offset, even if the tail is removed.
+        byte[] compactedTail = batch.clone();
+        ByteBuffer.wrap(compactedTail).order(ByteOrder.BIG_ENDIAN).putInt(23, 3);
+        recalcCrc(compactedTail);
+        ok(KafkaWire.parseBatches(compactedTail).get(0).lastOffsetDelta() == 3,
+                "stored compacted tail keeps original last offset");
+        bad(() -> KafkaRequests.produceV3(produceBody(compactedTail)),
+                "Produce cannot invent a later offset");
+        byte[] emptyCompacted = Arrays.copyOf(batch, 61); // magic-2 fixed header bytes
+        ByteBuffer emptyHeader = ByteBuffer.wrap(emptyCompacted).order(ByteOrder.BIG_ENDIAN);
+        emptyHeader.putInt(8, emptyCompacted.length - 12);
+        emptyHeader.putInt(23, 3);
+        emptyHeader.putInt(57, 0);
+        recalcCrc(emptyCompacted);
+        ok(KafkaWire.parseBatches(emptyCompacted).get(0).recordCount() == 0,
+                "empty compacted batch is structurally valid");
+        bad(() -> KafkaRequests.produceV3(produceBody(emptyCompacted)),
+                "Produce must contain at least one record");
+        byte[] sparseFirst = batch.clone();
+        ByteBuffer.wrap(sparseFirst).order(ByteOrder.BIG_ENDIAN).putInt(23, 1);
+        sparseFirst[64] = 2; // sole record offsetDelta 1 (zig-zag encoded)
+        recalcCrc(sparseFirst);
+        ok(KafkaWire.parseBatches(sparseFirst).get(0).lastOffsetDelta() == 1,
+                "stored batch may omit first record");
+        bad(() -> KafkaRequests.produceV3(produceBody(sparseFirst)),
+                "Produce cannot start at nonzero relative offset");
         byte[] compressed = batch.clone();
         compressed[22] = 1; // gzip compression bit (without compression)
         recalcCrc(compressed);
@@ -239,6 +290,11 @@ public final class KafkaWireTest {
         str(offsets, "events"); KafkaWire.putI32(offsets, 1);
         KafkaWire.putI32(offsets, 0); KafkaWire.putI64(offsets, -1);
         ok(KafkaRequests.listOffsetsV1(offsets.toByteArray()).partitions().size() == 1, "ListOffsets v1");
+        for (int replica : new int[]{-2, 0, 1, Integer.MAX_VALUE}) {
+            byte[] replicaQuery = offsets.toByteArray();
+            ByteBuffer.wrap(replicaQuery).putInt(0, replica);
+            bad(() -> KafkaRequests.listOffsetsV1(replicaQuery), "unsupported replica ListOffsets");
+        }
 
         KafkaWire.Cursor metadataResponse = new KafkaWire.Cursor(
                 KafkaResponses.metadataV0("events", 0, "127.0.0.1", 9092, 1));

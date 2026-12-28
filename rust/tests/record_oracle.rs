@@ -1,4 +1,4 @@
-use atto_kafka_wire_oracle::{crc32c, inspect_magic2};
+use atto_kafka_wire_oracle::{crc32c, inspect_magic2, inspect_produce_magic2};
 const GOLDEN: &str = include_str!("../../fixtures/kafka_magic2_one_record.hex");
 fn golden() -> Vec<u8> {
     let h: Vec<u8> = GOLDEN.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -53,4 +53,35 @@ fn with_recrc(b: &mut [u8]) {
         }
         let _ = inspect_magic2(&raw);
     }
+}
+
+#[test]
+fn compacted_storage_and_produce_profiles_are_distinct() {
+    let original = golden();
+    assert!(inspect_produce_magic2(&original).is_ok());
+    let mut sparse_tail = original.clone();
+    sparse_tail[23..27].copy_from_slice(&3i32.to_be_bytes());
+    with_recrc(&mut sparse_tail);
+    assert_eq!(inspect_magic2(&sparse_tail).unwrap().last_offset_delta, 3);
+    assert!(inspect_produce_magic2(&sparse_tail).is_err());
+    let mut sparse_first = original.clone();
+    sparse_first[23..27].copy_from_slice(&1i32.to_be_bytes());
+    sparse_first[64] = 2;
+    with_recrc(&mut sparse_first);
+    assert!(inspect_magic2(&sparse_first).is_ok());
+    assert!(inspect_produce_magic2(&sparse_first).is_err());
+    let mut empty = sparse_tail[..61].to_vec();
+    empty[8..12].copy_from_slice(&49i32.to_be_bytes());
+    empty[57..61].copy_from_slice(&0i32.to_be_bytes());
+    with_recrc(&mut empty);
+    assert_eq!(inspect_magic2(&empty).unwrap().record_count, 0);
+    assert!(inspect_produce_magic2(&empty).is_err());
+    let mut overflow = sparse_tail;
+    overflow[..8].copy_from_slice(&i64::MAX.to_be_bytes());
+    assert!(inspect_magic2(&overflow).is_err());
+    assert!(inspect_produce_magic2(&overflow).is_err());
+    let mut boundary = original;
+    boundary[..8].copy_from_slice(&i64::MAX.to_be_bytes());
+    assert_eq!(inspect_magic2(&boundary).unwrap().base_offset, i64::MAX);
+    assert!(inspect_produce_magic2(&boundary).is_ok());
 }
