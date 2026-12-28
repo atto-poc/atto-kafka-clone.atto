@@ -10,7 +10,7 @@ import java.util.Set;
 public final class KafkaRequests {
     private KafkaRequests() { }
 
-    public record Produce(short acks, int timeoutMs, List<ProducedPartition> partitions) { }
+    public record Produce(String transactionalId, short acks, int timeoutMs, List<ProducedPartition> partitions) { }
     public record ProducedPartition(String topic, int partition, byte[] recordBatches) { }
     public record Fetch(int replicaId, int maxWaitMs, int minBytes, int maxBytes,
                         int isolationLevel, List<FetchedPartition> partitions) { }
@@ -21,10 +21,10 @@ public final class KafkaRequests {
 
     public static void apiVersions(KafkaWire.Request request) throws KafkaWire.Malformed {
         int v = request.apiVersion();
-        if (request.apiKey() != 18 || v < 0 || v > 3)
+        if (request.apiKey() != 18 || v < 0 || v > 4)
             throw new KafkaWire.Malformed("unsupported ApiVersions version");
         KafkaWire.Cursor c = new KafkaWire.Cursor(request.body());
-        if (v == 3) {
+        if (v >= 3) {
             c.compactString(false, 256); // client software name
             c.compactString(false, 256); // version
             c.tags();
@@ -73,17 +73,14 @@ public final class KafkaRequests {
                 byte[] records = c.nullableBytes(KafkaWire.MAX_FRAME);
                 if (records == null || records.length == 0)
                     throw new KafkaWire.Malformed("no record batches");
-                for (KafkaWire.Batch batch : KafkaWire.parseBatches(records)) {
-                    if ((batch.attributes() & 0x7) != 0)
-                        throw new KafkaWire.Malformed("compressed records not yet supported");
-                }
+                KafkaWire.parseProduceBatches(records);
                 parts.add(new ProducedPartition(topic, partition, records));
                 if (parts.size() > KafkaWire.MAX_PARTITIONS)
                     throw new KafkaWire.Malformed("total partition count exceeds cap");
             }
         }
         c.atEnd();
-        return new Produce(acks, timeout, List.copyOf(parts));
+        return new Produce(transaction, acks, timeout, List.copyOf(parts));
     }
 
     public static Fetch fetchV4(byte[] body) throws KafkaWire.Malformed {
@@ -123,7 +120,7 @@ public final class KafkaRequests {
     public static ListOffsets listOffsetsV1(byte[] body) throws KafkaWire.Malformed {
         KafkaWire.Cursor c = new KafkaWire.Cursor(body);
         int replicaId = c.i32();
-        if (replicaId < -1) throw new KafkaWire.Malformed("invalid replica");
+        if (replicaId != -1) throw new KafkaWire.Malformed("only consumer ListOffsets supported");
         int nTopics = c.arrayCount(KafkaWire.MAX_TOPICS);
         List<OffsetQuery> parts = new ArrayList<>();
         Set<String> seen = new HashSet<>();

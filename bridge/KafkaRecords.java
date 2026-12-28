@@ -10,6 +10,8 @@ public final class KafkaRecords {
                                             int count, int lastOffsetDelta) throws KafkaWire.Malformed {
         if (start < 0 || size < 0 || start > bytes.length || size > bytes.length - start)
             throw new KafkaWire.Malformed("record region out of bounds");
+        if (count < 0 || count > 100_000 || lastOffsetDelta < 0)
+            throw new KafkaWire.Malformed("invalid record count/offset bounds");
         Reader c = new Reader(bytes, start, start + size);
         int last = -1;
         for (int i = 0; i < count; i++) {
@@ -17,33 +19,35 @@ public final class KafkaRecords {
             if (n < 0 || n > c.remaining())
                 throw new KafkaWire.Malformed("invalid record length");
             int recordEnd = c.pos + n;
-            int attrs = c.u8();
+            Reader record = new Reader(bytes, c.pos, recordEnd);
+            int attrs = record.u8();
             if (attrs != 0) throw new KafkaWire.Malformed("unsupported record attributes");
-            c.signedVarLong(); // timestamp delta, may be negative
-            int offsetDelta = c.signedVarInt();
+            record.signedVarLong(); // timestamp delta, may be negative
+            int offsetDelta = record.signedVarInt();
             if (offsetDelta <= last || offsetDelta > lastOffsetDelta)
                 throw new KafkaWire.Malformed("unordered record offsets");
             last = offsetDelta;
-            int keyLength = c.signedVarInt();
+            int keyLength = record.signedVarInt();
             if (keyLength < -1 || keyLength > KafkaWire.MAX_FRAME)
                 throw new KafkaWire.Malformed("invalid record key length");
-            if (keyLength >= 0) c.skip(keyLength);
-            int valueLength = c.signedVarInt();
+            if (keyLength >= 0) record.skip(keyLength);
+            int valueLength = record.signedVarInt();
             if (valueLength < -1 || valueLength > KafkaWire.MAX_FRAME)
                 throw new KafkaWire.Malformed("invalid record value length");
-            if (valueLength >= 0) c.skip(valueLength);
-            int headers = c.signedVarInt();
+            if (valueLength >= 0) record.skip(valueLength);
+            int headers = record.signedVarInt();
             if (headers < 0 || headers > 128) throw new KafkaWire.Malformed("record header count");
             for (int h = 0; h < headers; h++) {
-                int nameLength = c.signedVarInt();
+                int nameLength = record.signedVarInt();
                 if (nameLength < 0 || nameLength > 1024) throw new KafkaWire.Malformed("header name length");
-                c.skip(nameLength);
-                int headerValueLength = c.signedVarInt();
+                record.skip(nameLength);
+                int headerValueLength = record.signedVarInt();
                 if (headerValueLength < -1 || headerValueLength > KafkaWire.MAX_FRAME)
                     throw new KafkaWire.Malformed("header value length");
-                if (headerValueLength >= 0) c.skip(headerValueLength);
+                if (headerValueLength >= 0) record.skip(headerValueLength);
             }
-            if (c.pos != recordEnd) throw new KafkaWire.Malformed("record length mismatch");
+            if (record.remaining() != 0) throw new KafkaWire.Malformed("record length mismatch");
+            c.pos = recordEnd;
         }
         if (c.remaining() != 0) throw new KafkaWire.Malformed("trailing record data");
     }

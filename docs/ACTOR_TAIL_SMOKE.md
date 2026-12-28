@@ -1,6 +1,6 @@
 # Actor-owned partition tail smoke
 
-`guest/partition_actor_smoke.atto` now supports `TAIL` in the experimental, volatile single-partition actor. `TAIL` sends the latest appended string from the actor-owned `records` map, or `MISSING` before the first append. The state is never exposed to a Java or Rust implementation. This adds a bounded **read-after-append** behavior to the compiler guest fixture, not a Kafka `Fetch` API or durable log.
+`guest/partition_actor_smoke.atto` now supports `TAIL` in the experimental, volatile single-partition actor. `TAIL` sends the latest appended string from the actor-owned `records` array, or `MISSING` before the first append. The state is never exposed to a Java or Rust implementation. This adds a bounded **read-after-append** behavior to the compiler guest fixture, not a Kafka `Fetch` API or durable log.
 
 The smoke driver verifies:
 1. `TAIL` and `FETCH0` are `MISSING` before any append.
