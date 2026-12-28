@@ -68,7 +68,7 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
         val progressed = await self.fetch_once();
         val next = self.handle_state(critical-write |mut s| -> {
           s.backoff = if progressed then 0ms else (s.backoff * 2).min(2s) fi;
-          s.backoff
+          ^ s.backoff
         });
         actors.self_ref().send_after(next, Tick());
       }
@@ -94,7 +94,7 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
       end;
       s.log.truncate_to(at, change.epoch, s.epoch).or_throw();
       s.epoch = change.epoch;
-      (s.store.clone_ref(), at)
+      ^ (s.store.clone_ref(), at)
     });
     (await store.truncate(truncate_at)).or_throw();
   }

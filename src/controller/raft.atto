@@ -122,7 +122,7 @@ define pub serial actor MetadataController receives RequestVote | ElectionTimeou
       s.peers = startup.peers;
       s.store = take! startup.store;
       s.persistent = recovered;
-      s.persistent.current_term
+      ^ s.persistent.current_term
     });
     self.arm_timeout(term);
   }

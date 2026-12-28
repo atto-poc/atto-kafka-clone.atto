@@ -156,7 +156,7 @@ define pub serial actor TransactionCoordinator receives TxnRequest as
       val next = events.unwrap().iter().fold(current, |state, event| -> apply(state, event)).unwrap();
       if current.is_none() do s.next_producer_id += 1; fi
       s.transactions.upsert(request.id => next);
-      next
+      ^ next
     });
     mail.respond_with(Ok(updated)).or_throw();
   }

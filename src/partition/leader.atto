@@ -136,13 +136,13 @@ define pub serial actor PartitionLeader
     end
   }
 
-  private susp fnc produce(take! ActorMail<Produce> mail, Produce request) -> void using state.read, state.write {
+  private susp fnc produce(ActorMail<Produce> mail, Produce request) -> void using state.read, state.write {
     // 1. Validate the client's bytes before touching state (invariant 10).
     val batch = match<Option<records.RecordBatch>> records.decode_batch(request.batch) over
       on Ok(b) -> Some(b),
       on Err(error) -> {
         mail.respond_with(Err(KafkaError.CorruptMessage(error))).or_throw();
-        None
+        ^ None
       }
     end;
     guard batch.is_some() { return; }
@@ -159,7 +159,7 @@ define pub serial actor PartitionLeader
         return Err(KafkaError.NotEnoughReplicas(in_sync, s.min_in_sync));
       }
       val stamped = s.log.prepare(batch.unwrap(), s.epoch).map_err(|e| -> KafkaError.Log(e))?;
-      Ok((s.store.clone_ref(), stamped))
+      ^ Ok((s.store.clone_ref(), stamped))
     }) over
       on Ok(pair) -> Some(pair),
       on Err(error) -> { mail.respond_with(Err(error)).or_throw(); None }
@@ -233,7 +233,7 @@ define pub serial actor PartitionLeader
         }
       fi
       val batches = s.log.fetch_for_replica(request.offset, request.max_bytes).map_err(|e| -> KafkaError.Log(e))?;
-      Ok(ReplicaChunk(
+      ^ Ok(ReplicaChunk(
         :batches,
         high_watermark: s.log.high_watermark(),
         epoch_end_offset: s.log.end_offset_for_epoch(request.epoch)
