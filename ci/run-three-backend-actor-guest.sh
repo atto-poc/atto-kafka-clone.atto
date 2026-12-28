@@ -78,7 +78,7 @@ run_backend() {
     echo "${backend}=DENIED: nested or application checkout is not an independent compiler" >&2
     return 65
   }
-  for prior in "${accepted_compiler_roots[@]}"; do
+  for prior in ${accepted_compiler_roots[@]+"${accepted_compiler_roots[@]}"}; do
     [[ "$compiler" != "$prior" ]] || {
       echo "${backend}=DENIED: reused compiler checkout across backend roles" >&2
       return 65
