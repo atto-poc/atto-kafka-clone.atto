@@ -1,5 +1,5 @@
 // Compiler-backed Atto actor smoke candidate. No TCP or disk persistence.
-// The actor alone owns the log map and determines append sequence.
+// The actor alone owns the log array and determines append sequence.
 // Uses the legacy actor field model; actual compiler-backed guest still unverified.
 // Array<string> .add/.get are covered by independent compiler Java guest tests,
 // whereas Map<int,string> is intentionally not a supported typed-map domain.
@@ -24,6 +24,15 @@ define actor KafkaPartitionSmoke as
     fi
     do if mail.value == "APPEND" then
       self.expecting_record = true;
+      return;
+    fi
+    do if mail.value == "TAIL" then
+      // Actor-owned read: return the last appended record, never a host echo.
+      do if self.next_offset == 0 then
+        self.send("MISSING");
+      else
+        self.send(self.records.get(self.next_offset - 1));
+      fi
       return;
     fi
     do if mail.value == "FETCH0" then
@@ -54,17 +63,25 @@ end
 pub async routine main(): void {
   val worker = spawn KafkaPartitionSmoke();
   await worker.get_ready();
+  worker.send("TAIL");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH0");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("APPEND");
   worker.send("record-a");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("TAIL");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("APPEND");
   worker.send("record-b");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("TAIL");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH0");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("FETCH1");
+  stdio.println((await worker.outputs.next()).value.unwrap().value);
+  worker.send("UNKNOWN");
   stdio.println((await worker.outputs.next()).value.unwrap().value);
   worker.send("STOP");
   await worker.get_done();
