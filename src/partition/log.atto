@@ -1,0 +1,169 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The partition log as a pure value: offset assignment, high watermark,
+// bounded fetch and fenced truncation. No I/O, no actors, so every invariant
+// in docs/ARCHITECTURE.md that is about the log itself is checkable here.
+//
+//   2. offsets are 64-bit and strictly increasing; nobody but the leader
+//      assigns them (append() rewrites base_offset)
+//   5. high_watermark <= log_end_offset, and it never moves backwards
+//  10. out-of-range or truncated reads fail deterministically
+//
+// Constructs: class `invariant`, `requires` / `ensures`, persistent
+// collections, `with` copy-update, typed match arms, `guard`, `^`.
+
+import collections from std.collections;
+import records from +src/protocol/records;
+
+define pub newtype LeaderEpoch(i32)
+  where value gte 0;
+end
+
+define pub enum LogError as
+  OffsetOutOfRange(i64, i64, i64)       // requested, log start, high watermark
+  BatchTooLarge(int, int)
+  NonMonotonicHighWatermark(i64, i64)
+  StaleEpoch(LeaderEpoch, LeaderEpoch)  // presented, current
+end
+
+define pub struct EpochEntry as
+  LeaderEpoch epoch;
+  i64 start_offset;
+end
+
+define pub class PartitionLog as
+  private collections.PersistentList<records.RecordBatch> batches = collections.PersistentList.empty();
+  private collections.PersistentList<EpochEntry> epochs = collections.PersistentList.empty();
+  private i64 log_start_offset = 0;
+  private i64 log_end_offset = 0;
+  private i64 high_watermark = 0;
+  private int max_batch_bytes;
+
+  invariant self.log_start_offset lte self.high_watermark;
+  invariant self.high_watermark lte self.log_end_offset;
+  invariant self.batches.windows(2).all(|pair| -> pair[0].last_offset() + 1 eq pair[1].header.base_offset);
+
+  constructor(int max_batch_bytes) { self.max_batch_bytes = max_batch_bytes; }
+  constructor() { self(1048576); }
+
+  pub fnc log_end_offset() -> i64 :: self.log_end_offset end
+  pub fnc high_watermark() -> i64 :: self.high_watermark end
+  pub fnc log_start_offset() -> i64 :: self.log_start_offset end
+
+  // Leader-side append in two steps, so durable storage can sit between them:
+  //   prepare: pure; validates size and stamps base offset + leader epoch
+  //   commit:  publishes a prepared batch; it must still continue the log
+  // The log, not the client, chooses the base offset.
+  pub fnc prepare(records.RecordBatch batch, LeaderEpoch epoch) -> Result<records.RecordBatch, LogError> {
+    guard batch.size_bytes() lte self.max_batch_bytes {
+      return Err(LogError.BatchTooLarge(batch.size_bytes(), self.max_batch_bytes));
+    }
+    ^ records.with_base_offset(batch, self.log_end_offset)
+      // partitionLeaderEpoch sits at bytes 12..16, outside the CRC32C range.
+      |> |b| -> b with {
+        raw: b.raw.with_i32be(12, epoch.value),
+        header: b.header with {partition_leader_epoch: epoch.value}
+      }
+      |> |b| -> Ok(b);
+  }
+
+  pub fnc commit(records.RecordBatch stamped) -> void
+    requires stamped.header.base_offset eq self.log_end_offset;
+    ensures |_| -> stamped.last_offset() + 1 eq self.log_end_offset;
+  ::
+    self.note_epoch(LeaderEpoch(stamped.header.partition_leader_epoch), stamped.header.base_offset);
+    self.batches = self.batches.push(stamped);
+    self.log_end_offset = stamped.last_offset() + 1;
+  end
+
+  pub fnc append(records.RecordBatch batch, LeaderEpoch epoch) -> Result<records.RecordBatch, LogError> {
+    val stamped = self.prepare(batch, epoch)?;
+    self.commit(stamped);
+    ^ Ok(stamped);
+  }
+
+  // Follower-side append: offsets are already assigned by the leader and must
+  // continue this log exactly.
+  pub fnc append_replicated(records.RecordBatch batch) -> Result<void, LogError>
+    requires batch.header.base_offset eq self.log_end_offset;
+  ::
+    self.note_epoch(LeaderEpoch(batch.header.partition_leader_epoch), batch.header.base_offset);
+    self.batches = self.batches.push(batch);
+    self.log_end_offset = batch.last_offset() + 1;
+    ^ Ok(void);
+  end
+
+  pub fnc advance_high_watermark(i64 to) -> Result<void, LogError>
+    requires to lte self.log_end_offset;
+  ::
+    guard to gte self.high_watermark {
+      return Err(LogError.NonMonotonicHighWatermark(self.high_watermark, to));
+    }
+    self.high_watermark = to;
+    ^ Ok(void);
+  end
+
+  // Consumers read committed data only: [log_start, high_watermark).
+  // Fetching exactly at the high watermark is a valid empty read.
+  pub fnc fetch(i64 offset, int max_bytes) -> Result<List<records.RecordBatch>, LogError> {
+    guard offset gte self.log_start_offset and offset lte self.high_watermark {
+      return Err(LogError.OffsetOutOfRange(offset, self.log_start_offset, self.high_watermark));
+    }
+    ^ self.read(offset, max_bytes, self.high_watermark);
+  }
+
+  // Replicas read up to the log end, not the high watermark.
+  pub fnc fetch_for_replica(i64 offset, int max_bytes) -> Result<List<records.RecordBatch>, LogError> {
+    guard offset gte self.log_start_offset and offset lte self.log_end_offset {
+      return Err(LogError.OffsetOutOfRange(offset, self.log_start_offset, self.log_end_offset));
+    }
+    ^ self.read(offset, max_bytes, self.log_end_offset);
+  }
+
+  private fnc read(i64 offset, int max_bytes, i64 limit) -> Result<List<records.RecordBatch>, LogError> {
+    // The first batch is always returned whole even if it exceeds max_bytes
+    // (Kafka semantics), so a consumer can never get stuck.
+    let mut out = List<records.RecordBatch>.empty();
+    let mut used = 0;
+    val start = self.batches.partition_point(|b| -> b.last_offset() lt offset);
+    for batch in self.batches.iter_from(start) do
+      if batch.header.base_offset gte limit do break; fi
+      if !out.is_empty() and used + batch.size_bytes() gt max_bytes do break; fi
+      out.push(batch);
+      set used <- used + batch.size_bytes();
+    done
+    ^ Ok(out);
+  }
+
+  // Leader epoch cache: the first offset written in each epoch.
+  private fnc note_epoch(LeaderEpoch epoch, i64 offset) -> void {
+    val is_new = match<bool> self.epochs.last() over
+      on Some(entry) -> epoch.value gt entry.epoch.value,
+      on None -> true
+    end;
+    if is_new do self.epochs = self.epochs.push(EpochEntry(:epoch, start_offset: offset)); fi
+  }
+
+  // End offset of `epoch` = start of the next newer epoch, else the log end.
+  // A follower truncates to this before fetching under a new leader.
+  pub fnc end_offset_for_epoch(LeaderEpoch epoch) -> i64 {
+    ^ match<i64> self.epochs.iter().find(|entry| -> entry.epoch.value gt epoch.value) over
+      on Some(next) -> next.start_offset,
+      on None -> self.log_end_offset
+    end;
+  }
+
+  // Divergent-tail truncation, permitted only under a newer fenced epoch.
+  pub fnc truncate_to(i64 offset, LeaderEpoch presented, LeaderEpoch current) -> Result<int, LogError>
+    requires offset gte self.high_watermark;      // committed data is never truncated
+  ::
+    guard presented.value gt current.value {
+      return Err(LogError.StaleEpoch(presented, current));
+    }
+    val keep = self.batches.partition_point(|b| -> b.last_offset() lt offset);
+    val dropped = self.batches.length - keep;
+    self.batches = self.batches.take(keep);
+    self.epochs = self.epochs.filter(|entry| -> entry.start_offset lt offset);
+    self.log_end_offset = self.batches.last().map(|b| -> b.last_offset() + 1).unwrap_or(self.log_start_offset);
+    ^ Ok(dropped);
+  end
+end

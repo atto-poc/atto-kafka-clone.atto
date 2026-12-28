@@ -1,0 +1,129 @@
+// TIP TARGET SOURCE — atto-spec main (2026-12-26). NOT compiler-verified.
+// Topic administration: topic declarations, a fixed-size partition
+// assignment matrix, retention policy with refined types, an index layout,
+// and a metadata watcher that streams topic changes.
+//
+// Constructs exercised here (feature-coverage gate, atto-poc-conformance):
+// define module, define topic, markers/brands, const generics, refined
+// types, define layout, omittable formals, rebind formals, @Override,
+// typed pub/sub topics, counted select, for await, ownership bang
+// intrinsics, typeof!.
+
+import actors from std.actors;
+import time from std.time;
+
+define pub marker #replicated;
+define pub brand #topic_name;
+
+define pub module admin as
+
+  // --- topics as declarations ------------------------------------------------------
+  // A topic declaration is typed metadata: the payload type every producer
+  // and consumer must agree on (architecture/distributed-architecture-
+  // declarations-v1.md).
+  define topic OrdersTopic as
+    payload: OrderPlaced;
+    partitions: 3;
+    replication: 1;
+  end
+
+  define pub struct OrderPlaced as
+    string order_id;
+    i64 amount;
+  end
+
+  // --- refined retention ------------------------------------------------------------
+  type RetentionMs = i64 where self >= 60000;               // at least a minute
+  type PartitionCount = i32 where self >= 1 and self <= 4096;
+
+  define pub struct TopicConfig as
+    string name;
+    PartitionCount partitions;
+    RetentionMs retention_ms;
+  end
+
+  // Omittable formal: `retention_ms?` takes the checked default when absent.
+  pub fnc topic_config(string name, PartitionCount partitions, RetentionMs retention_ms?) -> TopicConfig {
+    ^ TopicConfig(:name, :partitions, retention_ms: retention_ms ?? RetentionMs(604800000));
+  }
+
+  // --- partition assignment matrix (const generics) -------------------------------------
+  // B brokers by P partitions, sized at compile time; a cell is true when the
+  // broker hosts a replica of the partition.
+  define pub struct Assignment<const usize B, const usize P> as
+    Array<bool, B * P> cells;
+  end
+
+  pub fnc round_robin<const usize B, const usize P>() -> Assignment<B, P> {
+    let mut cells = Array<bool, B * P>.filled(false);
+    for p in 0..P do
+      cells.set((p % B) * P + p, true);       // `set` places are names and fields, not indexes
+    done
+    ^ Assignment<B, P>(:cells);
+  }
+
+  // Columnar layout for the offset index: offsets and positions are scanned
+  // separately on lookup (language/define-layout-v1.md).
+  define pub struct IndexEntry as
+    i64 relative_offset;
+    i32 position;
+  end
+
+  define pub layout OffsetIndexColumns for IndexEntry as
+    representation SoA
+    alignment 64
+  end
+
+  // --- rebalancing with a rebind formal ------------------------------------------------
+  // `rebind` lets the body replace its local view of the plan without
+  // touching the caller's binding (language/implicit-argument-borrow-v1.md).
+  pub fnc rebalance(rebind TopicConfig config, int brokers) -> TopicConfig {
+    if config.partitions.value lt brokers do
+      set config <- config with {partitions: PartitionCount(brokers)};
+    fi
+    ^ config;
+  }
+
+  // --- a typed admin interface with an override ---------------------------------------
+
+  define pub interface MetadataSource as
+    susp fnc topics() -> List<TopicConfig>;
+  end
+
+  define pub class StaticMetadata implements MetadataSource as
+    private List<TopicConfig> known;
+    constructor(List<TopicConfig> known) { set self.known <- known; }
+
+    @Override
+    pub susp fnc topics() -> List<TopicConfig> {
+      // An immutable snapshot for readers: no caller can mutate the cache.
+      ^ freeze! self.known;
+    }
+  end
+
+  // --- watching metadata changes ------------------------------------------------------------
+  // Counted select: wait for up to 4 change notices per admission; then the
+  // same notices as a stream for `for await` consumers.
+  pub susp fnc collect_changes(Channel<TopicConfig> changes) -> List<TopicConfig> {
+    val Future<Array<TopicConfig>> batch = select<TopicConfig>(4) over
+      when readch changes: TopicConfig config -> config
+    end;
+    ^ (await batch).to_list();
+  }
+
+  pub susp fnc publish_changes(Channel<TopicConfig> changes) -> int {
+    val topic = actors.group("kafka.admin").topic<TopicConfig>("topic.changes");
+    let mut published = 0;
+    val stream = select_stream<TopicConfig> over
+      when readch changes: TopicConfig config -> config
+    end;
+    for await const config of stream.async_iter() {
+      topic.try_publish(share! config).or_throw();
+      set published += 1;
+    }
+    ^ published;
+  }
+
+  // The admin API reports the static type it checked against, for tooling.
+  pub fnc config_type_name() -> string :: typeof!(topic_config("t", PartitionCount(1))).name end
+end
