@@ -548,6 +548,7 @@ public final class KafkaAttoTcpBridge {
                     client.getOutputStream().flush();
                 }
             }
+            System.err.println("Kafka client reached bounded request quota; closing connection");
         } catch (IOException rejected) {
             System.err.println("Kafka client disconnected: " + rejected.getClass().getSimpleName()
                     + " reason=" + String.valueOf(rejected.getMessage()));
