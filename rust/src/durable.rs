@@ -104,6 +104,14 @@ fn validate(header: &[u8; HEADER], batch: &[u8], offset: u64, epoch: u64) -> io:
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ack { Write, Fsync }
+
+/// Physical fault boundaries. Production appends always use a no-op callback.
+/// Only explicitly feature-gated test builds can inject failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultPhase {
+    BeforeRotate, AfterRotate, BeforeWrite, AfterHeaderWrite,
+    AfterPayloadWrite, BeforeLogFsync, AfterLogFsync, AfterIndexWrite, AfterIndexFsync,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub max_batch_bytes: usize,
@@ -133,7 +141,8 @@ struct Segment { base: u64, end: u64, bytes: u64, positions: Vec<u64> }
 #[derive(Debug)]
 pub struct Log {
     root: PathBuf, config: Config, segments: Vec<Segment>,
-    next: u64, epoch: u64, bytes: u64, ack_floor: u64, ack_epoch: u64, poisoned: bool,
+    next: u64, epoch: u64, active_epoch: Option<u64>, bytes: u64,
+    ack_floor: u64, ack_epoch: u64, poisoned: bool,
 }
 impl Log {
     pub fn open(path: impl AsRef<Path>, config: Config) -> io::Result<Self> {
@@ -166,7 +175,8 @@ impl Log {
         if bases.first().is_some_and(|v| *v != 0) { return Err(bad("partition begins at wrong offset")); }
         let (ack_floor, ack_epoch) = read_ack_floor(&root, !bases.is_empty())?;
         let mut log = Self { root, config, segments: Vec::new(),
-            next: 0, epoch: 0, bytes: 0, ack_floor, ack_epoch, poisoned: false };
+            next: 0, epoch: 0, active_epoch: None, bytes: 0,
+            ack_floor, ack_epoch, poisoned: false };
         for (i, &base) in bases.iter().enumerate() {
             if base != log.next { return Err(bad("segment offset gap or overlap")); }
             log.recover_segment(base, i + 1 == bases.len())?;
@@ -196,16 +206,18 @@ impl Log {
         let path = self.path(base, "log");
         checked_file(&path)?;
         let mut file = OpenOptions::new().read(true).write(last).open(&path)?;
-        let mut size = file.metadata()?.len();
+        let size = file.metadata()?.len();
         if size > self.config.max_segment_bytes { return Err(bad("segment quota")); }
         let mut cursor = 0u64;
         let mut index = Vec::new();
         let mut positions = Vec::new();
         while cursor < size {
             if size - cursor < HEADER as u64 {
-                if !last { return Err(bad("torn non-final header")); }
-                if self.next < self.ack_floor { return Err(bad("torn fsync-acknowledged header")); }
-                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+                // An unacknowledged but fsynced record is indistinguishable
+                // from an acknowledged one after crash. Never discard bytes.
+                // The ack ledger (checked in open) separately refuses any
+                // recovery that would lose an acknowledged offset.
+                return Err(bad("torn log header: explicit repair required"));
             }
             file.seek(SeekFrom::Start(cursor))?;
             let mut head = [0u8; HEADER];
@@ -218,9 +230,7 @@ impl Log {
             let end = cursor.checked_add(HEADER as u64 + len as u64)
                 .ok_or_else(|| bad("length overflow"))?;
             if end > size {
-                if !last { return Err(bad("torn non-final payload")); }
-                if self.next < self.ack_floor { return Err(bad("torn fsync-acknowledged payload")); }
-                file.set_len(cursor)?; file.sync_all()?; size = cursor; break;
+                return Err(bad("torn log payload: explicit repair required"));
             }
             let mut bytes = vec![0u8; len];
             file.read_exact(&mut bytes)?;
@@ -251,9 +261,40 @@ impl Log {
     }
     pub fn next_offset(&self) -> u64 { self.next }
     pub fn segment_count(&self) -> usize { self.segments.len() }
+    /// Disk primitive calls this only after supervisor ACTIVATE and a
+    /// durable journal write while holding the exclusive process lease.
+    /// The physical log is not the actor: it checks a generation but never
+    /// allocates an actor offset or decides to acknowledge Kafka Produce.
+    pub fn activate_epoch(&mut self, epoch: u64) -> io::Result<()> {
+        if self.active_epoch.is_some() || epoch == 0 || epoch <= self.epoch
+            || epoch > 2_147_483_647 {
+            return Err(fence("stale or already activated supervisor epoch"));
+        }
+        self.active_epoch = Some(epoch);
+        Ok(())
+    }
     pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn active_epoch(&self) -> Option<u64> { self.active_epoch }
     pub fn append(&mut self, offset: u64, epoch: u64, batch: &[u8], ack: Ack) -> io::Result<Receipt> {
+        self.append_inner(offset, epoch, batch, ack, |_| Ok(()))
+    }
+
+    /// Only compiled into an explicitly opted-in fault test binary. A
+    /// production `cargo build --release` cannot invoke this API.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn append_fault_injected<F>(&mut self, offset: u64, epoch: u64,
+                                    batch: &[u8], ack: Ack, hook: F) -> io::Result<Receipt>
+    where F: FnMut(FaultPhase) -> io::Result<()> {
+        self.append_inner(offset, epoch, batch, ack, hook)
+    }
+
+    fn append_inner<F>(&mut self, offset: u64, epoch: u64, batch: &[u8],
+                       ack: Ack, mut hook: F) -> io::Result<Receipt>
+    where F: FnMut(FaultPhase) -> io::Result<()> {
         if self.poisoned { return Err(fence("poisoned; restart and recover")); }
+        if self.active_epoch.is_some_and(|active| epoch != active) {
+            return Err(fence("stale actor generation: epoch differs from activation"));
+        }
         if offset != self.next || offset > i64::MAX as u64 || epoch < self.epoch {
             return Err(bad("stale, duplicate or gapped actor offset/epoch"));
         }
@@ -273,7 +314,9 @@ impl Log {
             .is_none_or(|n| n > self.config.max_total_bytes) { return Err(bad("disk quota")); }
         let operation = (|| -> io::Result<()> {
             if self.segments.last().is_none_or(|s| s.bytes + size > self.config.max_segment_bytes) {
+                hook(FaultPhase::BeforeRotate)?;
                 self.rotate()?;
+                hook(FaultPhase::AfterRotate)?;
             }
             let seg = self.segments.last().ok_or_else(|| bad("missing segment"))?;
             let path = self.path(seg.base, "log");
@@ -282,17 +325,29 @@ impl Log {
             checked_file(&idxpath)?;
             let mut file = OpenOptions::new().append(true).open(path)?;
             if file.metadata()?.len() != seg.bytes { return Err(fence("concurrent file modification")); }
+            hook(FaultPhase::BeforeWrite)?;
             file.write_all(&head)?;
+            hook(FaultPhase::AfterHeaderWrite)?;
             file.write_all(batch)?;
-            if ack == Ack::Fsync { file.sync_data()?; }
+            hook(FaultPhase::AfterPayloadWrite)?;
+            if ack == Ack::Fsync {
+                // Test-only hook normally no-op. It allows a controlled
+                // cancellation barrier at the actual pre-fsync syscall
+                // boundary without modifying the production syscall path.
+                hook(FaultPhase::BeforeLogFsync)?;
+                file.sync_data()?;
+            }
+            hook(FaultPhase::AfterLogFsync)?;
             let mut index = OpenOptions::new().append(true).open(idxpath)?;
             if index.metadata()?.len() != (seg.end - seg.base) * 16 {
                 return Err(fence("concurrent index modification"));
             }
             index.write_all(&offset.to_be_bytes())?;
             index.write_all(&seg.bytes.to_be_bytes())?;
+            hook(FaultPhase::AfterIndexWrite)?;
             if ack == Ack::Fsync {
                 index.sync_data()?;
+                hook(FaultPhase::AfterIndexFsync)?;
                 // This barrier follows log+index fsync. It MUST complete
                 // before the actor can receive a successful SYNCED receipt.
                 persist_ack(&self.root, offset + 1, epoch)?;

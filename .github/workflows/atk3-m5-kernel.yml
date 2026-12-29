@@ -1,0 +1,56 @@
+name: M5 Linux real kernel write failures and canceled Rust ATK3 worker
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kafka-m5-kernel-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  m5-linux-kernel:
+    name: RLIMIT_FSIZE real kernel EFBIG + pre-fsync cancel/lease (HOST_ONLY actor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify exact HEAD/tree, Linux and real runner admission
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "M5_KAFKA_SOURCE_HEAD=$(git rev-parse HEAD)"
+          echo "M5_KAFKA_SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "GITHUB_RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+      - name: Execute actual kernel EFBIG, pre-fsync SIGKILL, Rust lease, Java cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-atk3-m5-kernel.sh
+          echo "M5_LINUX_REAL_KERNEL_AND_HOST_CANCELLATION=EXECUTED_PASS"
+      - name: Verify fault selector cannot be enabled in production Rust build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --offline --manifest-path rust/Cargo.toml \
+            --no-default-features --target-dir /tmp/m5-production --bin kafka_disk_primitive
+          test -x /tmp/m5-production/debug/kafka_disk_primitive
+          if strings /tmp/m5-production/debug/kafka_disk_primitive |
+            grep -Eq 'ATTO_KAFKA_TEST_GATE_DIR|BLOCK_BEFORE_LOG_FSYNC|ATTO_KAFKA_TEST_FAULT'; then
+            echo "TEST_FAULT_SELECTOR_LEAKED_INTO_PRODUCTION=YES" >&2
+            exit 1
+          fi
+          echo "M5_PRODUCTION_FAULT_HOOKS=ABSENT"

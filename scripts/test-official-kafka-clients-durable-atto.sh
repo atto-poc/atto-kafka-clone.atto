@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiler-backed Atto guest, real Kafka Java clients, Rust fsync, forced restart.
 # Not a host-only actor double. CI must execute against an exact pinned compiler tree.
-set -euo pipefail
+set -Eeuo pipefail
 if (( $# < 1 || $# > 4 )); then
   echo "usage: $0 /absolute/oreslang-source.java [PORT=19092] [FIRST=1000] [SECOND=1000]" >&2
   exit 64
@@ -41,6 +41,25 @@ echo "COMPILER_SOURCE_TREE=$(git -C "$compiler" rev-parse 'HEAD^{tree}')"
 echo "RUST_TOOLCHAIN=$(rustc --version)"
 tmp="$(mktemp -d)"
 pid=""
+# Failure receipt: a client-side disconnect alone is NOT enough to diagnose
+# whether the actor, disk primitive, or TCP bridge rejected the append.
+diagnose_failure() {
+  local rc=$?
+  echo "ATK3_REAL_KAFKA_FAILURE=YES exit=$rc" >&2
+  echo "ATK3_GUEST_MODE=REAL_COMPILED_ATTO" >&2
+  if [[ -f "$tmp/server.err" ]]; then
+    echo "ATK3_SERVER_STDERR_TAIL_BEGIN" >&2
+    tail -n 120 "$tmp/server.err" >&2 || true
+    echo "ATK3_SERVER_STDERR_TAIL_END" >&2
+  fi
+  if [[ -f "$tmp/server.out" ]]; then
+    echo "ATK3_SERVER_STDOUT_TAIL_BEGIN" >&2
+    tail -n 30 "$tmp/server.out" >&2 || true
+    echo "ATK3_SERVER_STDOUT_TAIL_END" >&2
+  fi
+  exit "$rc"
+}
+trap diagnose_failure ERR
 cleanup() {
   local status=$?
   if (( status != 0 )); then
@@ -97,6 +116,21 @@ if ! cmp -s "$tmp/actor.out" "$root/guest/kafka_partition_durable_stdio.expected
   exit 1
 fi
 echo "ATTO_KAFKA_DURABLE_REAL_GUEST_PREFLIGHT=EXECUTED_PASS"
+# Real Atto sealed generation must reject stale COMMIT without changing
+# the actor watermark. This is compiler-backed negative evidence.
+if ! java -cp "$tmp/classes:$compiler_cp" AttoKafkaGuestMain "$guest" \
+      < "$root/guest/kafka_partition_epoch_stale.input" \
+      > "$tmp/stale.out" 2> "$tmp/stale.err"; then
+  echo "ATTO_KAFKA_STALE_ACTOR_COMMIT_PREFLIGHT=FAIL" >&2
+  tail -n 100 "$tmp/stale.err" >&2 || true
+  exit 1
+fi
+if ! cmp -s "$tmp/stale.out" "$root/guest/kafka_partition_epoch_stale.expected"; then
+  echo "ATTO_KAFKA_STALE_ACTOR_TRANSCRIPT=FAIL" >&2
+  diff -u "$root/guest/kafka_partition_epoch_stale.expected" "$tmp/stale.out" >&2 || true
+  exit 1
+fi
+echo "ATTO_KAFKA_STALE_ACTOR_COMMIT_PREFLIGHT=EXECUTED_PASS"
 start_broker() {
   java -cp "$tmp/classes" KafkaAttoTcpBridge "$port" \
     --durable "$tmp/data/partition" "$disk" -- \

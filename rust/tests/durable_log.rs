@@ -55,7 +55,7 @@ fn fsync_rotation_and_restart_preserve_continuous_actor_offsets() {
     assert!(log.append(121, 3, &batch(121), Ack::Fsync).is_err());
 }
 #[test]
-fn partial_header_recovers_last_confirmed_entry() {
+fn partial_header_requires_explicit_repair_without_deleting_bytes() {
     let temp = Scratch::new();
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
@@ -65,13 +65,13 @@ fn partial_header_recovers_last_confirmed_entry() {
     let before = fs::metadata(&file).unwrap().len();
     OpenOptions::new().append(true).open(&file).unwrap()
         .write_all(b"ATK3\x00").unwrap();
-    let recovered = Log::open(&root, cfg()).unwrap();
-    assert_eq!(recovered.next_offset(), 1);
-    assert_eq!(fs::metadata(file).unwrap().len(), before);
-    assert_eq!(recovered.read_from(0, 4, 512).unwrap(), vec![batch(0)]);
+    let observed = fs::read(&file).unwrap();
+    assert_eq!(observed.len() as u64, before + 5);
+    assert!(Log::open(&root, cfg()).is_err(), "no silent removal of uncertain ACK");
+    assert_eq!(fs::read(&file).unwrap(), observed, "invalid tail retained");
 }
 #[test]
-fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
+fn partial_payload_fails_closed_without_silent_offset_loss() {
     let temp = Scratch::new();
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
@@ -84,10 +84,11 @@ fn partial_payload_truncates_only_uncommitted_tail_and_rebuilds_index() {
     fs::write(&file, &data[..boundary + 45]).unwrap();
     let index = segments(&root, ".index").pop().unwrap();
     fs::write(&index, b"bad derived index").unwrap();
-    let recovered = Log::open(&root, cfg()).unwrap();
-    assert_eq!(recovered.next_offset(), 1);
-    assert_eq!(recovered.read_from(0, 5, 512).unwrap(), vec![batch(0)]);
-    assert_eq!(fs::metadata(index).unwrap().len(), 16);
+    let truncated = fs::read(&file).unwrap();
+    let original_index = fs::read(&index).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "unknown commit state must fail closed");
+    assert_eq!(fs::read(&file).unwrap(), truncated);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
 }
 #[test]
 fn full_corruption_fails_instead_of_dropping_acknowledged_record() {
@@ -212,7 +213,10 @@ fn previously_fsynced_record_truncation_fails_closed_without_repairing_away_evid
     assert_eq!(fs::read(segment).unwrap(), truncated);
 }
 #[test]
-fn incomplete_unacknowledged_tail_can_still_be_repaired_safely() {
+fn incomplete_unacknowledged_tail_fails_closed_without_silent_truncation() {
+    // Fail-closed (HEAD/ATK3 policy): even an unacknowledged torn tail is
+    // never silently truncated on recovery; explicit repair is required.
+    // The ack ledger still guarantees acknowledged offsets are never lost.
     let temp = Scratch::new();
     let root = temp.log();
     let mut log = Log::open(&root, cfg()).unwrap();
@@ -221,10 +225,10 @@ fn incomplete_unacknowledged_tail_can_still_be_repaired_safely() {
     drop(log);
     let segment = segments(&root, ".log").pop().unwrap();
     let old = fs::read(&segment).unwrap();
-    fs::write(&segment, &old[..old.len() - 13]).unwrap();
-    let recovered = Log::open(&root, cfg()).unwrap();
-    assert_eq!(recovered.next_offset(), 1);
-    assert_eq!(recovered.read_from(0, 2, 512).unwrap(), vec![batch(0)]);
+    let truncated = &old[..old.len() - 13];
+    fs::write(&segment, truncated).unwrap();
+    assert!(Log::open(&root, cfg()).is_err(), "torn tail must fail closed");
+    assert_eq!(fs::read(segment).unwrap(), truncated, "torn bytes preserved");
 }
 #[test]
 fn corrupt_or_missing_acknowledgment_checkpoint_is_fatal() {
@@ -282,4 +286,26 @@ fn symlinks_are_not_valid_partition_directories_or_segments() {
     drop(log);
     symlink(temp.0.join("missing"), root.join("00000000000000000000.log")).unwrap();
     assert!(Log::open(&root, cfg()).is_err());
+}
+
+#[test]
+fn production_activation_bound_log_rejects_stale_or_future_epochs() {
+    let temp = Scratch::new();
+    let root = temp.log();
+    let mut first = Log::open(&root, cfg()).unwrap();
+    assert!(first.activate_epoch(0).is_err());
+    first.activate_epoch(1).unwrap();
+    assert!(first.activate_epoch(2).is_err(), "cannot rebind live writer");
+    assert!(first.append(0, 0, &batch(0), Ack::Fsync).is_err(), "old generation rejected");
+    assert!(first.append(0, 2, &batch(0), Ack::Fsync).is_err(), "future generation rejected");
+    assert_eq!(first.append(0, 1, &batch(0), Ack::Fsync).unwrap().epoch, 1);
+    drop(first);
+    let mut second = Log::open(&root, cfg()).unwrap();
+    assert_eq!(second.epoch(), 1, "old epoch from durable record recovered");
+    assert!(second.activate_epoch(1).is_err(), "cannot re-activate stale epoch");
+    second.activate_epoch(2).unwrap();
+    assert!(second.append(1, 1, &batch(1), Ack::Fsync).is_err());
+    assert_eq!(second.append(1, 2, &batch(1), Ack::Fsync).unwrap().epoch, 2);
+    assert_eq!(second.next_offset(), 2);
+    println!("ATK3_GENERATION_FENCED_LOG=EXECUTED_PASS");
 }

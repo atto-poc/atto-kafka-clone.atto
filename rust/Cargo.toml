@@ -8,3 +8,11 @@ publish = false
 path = "src/lib.rs"
 
 # No dependencies: independent HOST_ONLY test oracle, not an Atto backend.
+
+[features]
+default = []
+# Explicit test-only storage injection. Never enable in release artifacts.
+fault-injection = []
+# Integration tests only. Explicitly mount an isolated 8MiB tmpfs in CI.
+# Never built into the production broker binary.
+m6-enospc = []

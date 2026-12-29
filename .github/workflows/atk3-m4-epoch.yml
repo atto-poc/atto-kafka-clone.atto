@@ -1,0 +1,63 @@
+name: M4 ATK3 supervisor-epoch fencing negative tests
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: atk3-m4-epoch-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  epoch-rust:
+    name: Rust activation journal, stale-epoch and physical fault gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify exact SHA/tree and run all Rust negative tests
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "SOURCE_HEAD=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          echo "RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          cargo test --offline --manifest-path rust/Cargo.toml --features fault-injection --all-targets -- --nocapture
+          cargo build --offline --manifest-path rust/Cargo.toml --no-default-features --bin kafka_disk_primitive
+          if strings rust/target/debug/kafka_disk_primitive | grep -Fq "ATTO_KAFKA_TEST_FAULT"; then
+            echo "FAULT_SELECTOR_LEAKED_INTO_PRODUCTION=YES" >&2; exit 1
+          fi
+          echo "ATK3_EPOCH_RUST_NEGATIVE=EXECUTED_PASS"
+  epoch-java:
+    name: Real Rust storage with Java actor double (not real Atto)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Exact-head Java+Rust supervisor and crash fault tests
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          echo "SOURCE_HEAD=$(git rev-parse HEAD)"
+          echo "SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')"
+          bash scripts/test-atk3-fault-boundaries.sh
+          echo "ATTO_GUEST=NOT_EXECUTED_IN_THIS_JOB"
+          echo "ATK3_M4_JAVA_RUST_HOST_ONLY=EXECUTED_PASS"
