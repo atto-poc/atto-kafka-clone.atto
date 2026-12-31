@@ -7,11 +7,11 @@
 // pinned by CI blob hashes. src/partition/stdio_bridge.atto is the tip
 // counterpart of guest/kafka_partition_stdio.atto.
 
+#![permissions(net.listen("127.0.0.1:19092"))]
+
 import stdio from std.io;
 import signals from std.process.signals;
 import broker from +src/broker;
-
-#![permissions(net.listen("127.0.0.1:19092"))]
 
 pub susp fnc main() -> int {
   val supervisor = await spawn broker.BrokerSupervisor();
