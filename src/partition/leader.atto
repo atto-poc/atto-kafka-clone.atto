@@ -61,23 +61,23 @@ end
 // --- messages ---------------------------------------------------------------------------
 
 define pub class Produce implements actors.UnaryRequest<Result<i64, KafkaError>> as
-  const plog.LeaderEpoch expected_epoch;
-  const Bytes batch;
-  const Acks acks;
+  val plog.LeaderEpoch expected_epoch;
+  val Bytes batch;
+  val Acks acks;
 end
 
 define pub class Fetch implements actors.UnaryRequest<Result<(i64, List<records.RecordBatch>), KafkaError>> as
-  const i64 offset;
-  const int max_bytes;
+  val i64 offset;
+  val int max_bytes;
 end
 
 // A follower's fetch doubles as its progress report: fetching from `offset`
 // means it durably holds everything below it.
 define pub class ReplicaFetch implements actors.UnaryRequest<Result<ReplicaChunk, KafkaError>> as
-  const int replica_id;
-  const plog.LeaderEpoch epoch;
-  const i64 offset;
-  const int max_bytes;
+  val int replica_id;
+  val plog.LeaderEpoch epoch;
+  val i64 offset;
+  val int max_bytes;
 end
 
 define pub struct ReplicaChunk as
@@ -87,7 +87,7 @@ define pub struct ReplicaChunk as
 end
 
 define pub class ListOffsets implements actors.UnaryRequest<Result<i64, KafkaError>> as
-  const i64 timestamp;             // -2 earliest, -1 latest; others unsupported
+  val i64 timestamp;             // -2 earliest, -1 latest; others unsupported
 end
 
 define pub struct BecomeLeader as
@@ -120,8 +120,8 @@ define pub serial actor PartitionLeader
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut s| -> {
-      s.broker_id = startup.broker_id;
-      s.store = take! startup.store;
+      set s.broker_id <- startup.broker_id;
+      set s.store <- take! startup.store;
     });
   }
 
@@ -254,9 +254,9 @@ define pub serial actor PartitionLeader
   private fnc become_leader(BecomeLeader change) -> void using state.write {
     self.handle_state(critical-write |mut s| -> {
       guard change.epoch.value gt s.epoch.value { return; }
-      s.epoch = change.epoch;
-      s.fenced = false;
-      s.min_in_sync = change.min_in_sync;
+      set s.epoch <- change.epoch;
+      set s.fenced <- false;
+      set s.min_in_sync <- change.min_in_sync;
       s.replica_progress = change.in_sync_replicas.iter()
         .filter(|id| -> id neq s.broker_id)
         .map(|id| -> id => s.log.high_watermark())

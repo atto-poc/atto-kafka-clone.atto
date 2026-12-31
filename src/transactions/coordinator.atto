@@ -124,8 +124,8 @@ define pub interface TxnLog as
 end
 
 define pub class TxnRequest implements actors.UnaryRequest<Result<TxnMetadata, TxnError>> as
-  const TransactionalId id;
-  const TxnCommand command;
+  val TransactionalId id;
+  val TxnCommand command;
 end
 
 define pub serial actor TransactionCoordinator receives TxnRequest as
@@ -138,7 +138,7 @@ define pub serial actor TransactionCoordinator receives TxnRequest as
 
   on_start() -> void using state.write {
     val startup = self.take_init();
-    self.handle_state(critical-write |mut s| -> { s.log = take! startup.log; });
+    self.handle_state(critical-write |mut s| -> { set s.log <- take! startup.log; });
   }
 
   susp receive(ActorMail<TxnRequest> mail) -> void using state.read, state.write {
@@ -154,7 +154,7 @@ define pub serial actor TransactionCoordinator receives TxnRequest as
     (await log.append(request.id, events.unwrap())).or_throw();
     val updated = self.handle_state(critical-write |mut s| -> {
       val next = events.unwrap().iter().fold(current, |state, event| -> apply(state, event)).unwrap();
-      if current.is_none() do s.next_producer_id += 1; fi
+      if current.is_none() do set s.next_producer_id += 1; fi
       s.transactions.upsert(request.id => next);
       ^ next
     });

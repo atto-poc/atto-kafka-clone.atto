@@ -130,23 +130,23 @@ end
 // --- messages and actor ----------------------------------------------------------------------
 
 define pub class JoinGroup implements actors.UnaryRequest<Result<Generation, GroupError>> as
-  const MemberId member;
+  val MemberId member;
 end
 
 define pub class Heartbeat implements actors.UnaryRequest<Result<void, GroupError>> as
-  const MemberId member;
-  const Generation generation;
+  val MemberId member;
+  val Generation generation;
 end
 
 define pub class CommitOffset implements actors.UnaryRequest<Result<void, GroupError>> as
-  const MemberId member;
-  const Generation generation;
-  const OffsetKey key;
-  const i64 offset;
+  val MemberId member;
+  val Generation generation;
+  val OffsetKey key;
+  val i64 offset;
 end
 
 define pub class LeaveGroup implements actors.UnaryRequest<Result<void, GroupError>> as
-  const MemberId member;
+  val MemberId member;
 end
 
 define struct RebalanceDeadline as
@@ -170,9 +170,9 @@ define pub serial actor GroupCoordinator implements GroupProtocol
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut s| -> {
-      s.group = startup.group;
-      s.offsets = take! startup.offsets;
-      s.rebalance_timeout = startup.rebalance_timeout;
+      set s.group <- startup.group;
+      set s.offsets <- take! startup.offsets;
+      set s.rebalance_timeout <- startup.rebalance_timeout;
     });
   }
 
@@ -225,7 +225,7 @@ define pub serial actor GroupCoordinator implements GroupProtocol
     ^ self.handle_state(critical-write |mut s| -> {
       val result = step(s.view, event);
       do match<void> result over
-        on Ok(next) -> { s.view = next; }
+        on Ok(next) -> { set s.view <- next; }
         on Err(_) -> {}
       end
       val arm = if s.view.phase eq GroupPhase.PreparingRebalance

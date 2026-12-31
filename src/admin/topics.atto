@@ -11,6 +11,7 @@
 
 import actors from std.actors;
 import time from std.time;
+import stdio from std.io;
 
 define pub marker #replicated;
 define pub brand #topic_name;
@@ -47,6 +48,12 @@ define pub module admin as
     ^ TopicConfig(:name, :partitions, retention_ms: retention_ms ?? RetentionMs(604800000));
   }
 
+  // Overload by source-visible arity (spec/27-aot-overloads-nested-and-binary-
+  // patterns.md §1): a one-partition topic with the default retention.
+  pub fnc topic_config(string name) -> TopicConfig {
+    ^ topic_config(name, PartitionCount(1));
+  }
+
   // --- partition assignment matrix (const generics) -------------------------------------
   // B brokers by P partitions, sized at compile time; a cell is true when the
   // broker hosts a replica of the partition.
@@ -55,7 +62,7 @@ define pub module admin as
   end
 
   pub fnc round_robin<const usize B, const usize P>() -> Assignment<B, P> {
-    let mut cells = Array<bool, B * P>.filled(false);
+    let mut Array<bool, B * P> cells = Array.filled(false);   // length from the type
     for p in 0..P do
       cells.set((p % B) * P + p, true);       // `set` places are names and fields, not indexes
     done
@@ -120,8 +127,15 @@ define pub module admin as
     for await const config of stream.async_iter() {
       topic.try_publish(share! config).or_throw();
       set published += 1;
+      // Paren-free call: the semicolon ends its arguments
+      // (language/unparenthesized-invocation-v1.md).
+      note_change config.name, published;
     }
     ^ published;
+  }
+
+  fnc note_change(string name, int seq) -> void {
+    stdio.out << "topic ${name}: change ${seq}";
   }
 
   // The admin API reports the static type it checked against, for tooling.
