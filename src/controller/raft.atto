@@ -82,7 +82,7 @@ end
 // --- actor ------------------------------------------------------------------------------------
 
 define pub class RequestVote implements actors.UnaryRequest<VoteResponse> as
-  const VoteRequest vote;
+  val VoteRequest vote;
 end
 
 define struct ElectionTimeout as
@@ -106,7 +106,7 @@ define pub serial actor MetadataController receives RequestVote | ElectionTimeou
     let NodeId id: NodeId(0);
     let List<ActorRef<MetadataController>> peers: [];
     let QuorumStateStore store;
-    let Persistent persistent: Persistent(current_term: Term(0), voted_for: None);
+    let Persistent vote_state: Persistent(current_term: Term(0), voted_for: None);
     let LogPosition log: LogPosition(last_term: Term(0), last_index: LogIndex(0));
     let Role role: Role.Follower;
     let LogIndex commit_index: LogIndex(0);
@@ -118,11 +118,11 @@ define pub serial actor MetadataController receives RequestVote | ElectionTimeou
     // Recover term/vote before serving anything.
     val recovered = (await startup.store.load()).or_throw();
     val term = self.handle_state(critical-write |mut s| -> {
-      s.id = startup.id;
-      s.peers = startup.peers;
-      s.store = take! startup.store;
-      s.persistent = recovered;
-      ^ s.persistent.current_term
+      set s.id <- startup.id;
+      set s.peers <- startup.peers;
+      set s.store <- take! startup.store;
+      set s.vote_state <- recovered;
+      ^ s.vote_state.current_term
     });
     self.arm_timeout(term);
   }
@@ -130,34 +130,34 @@ define pub serial actor MetadataController receives RequestVote | ElectionTimeou
   susp receive(ActorMail<RequestVote | ElectionTimeout | VoteResult> mail) -> void using state.read, state.write {
     do match<void> mail.value over
       is RequestVote as request -> {
-        val (current, ours, store) = self.handle_state(critical-read |s| -> (s.persistent, s.log, s.store.clone_ref()));
+        val (current, ours, store) = self.handle_state(critical-read |s| -> (s.vote_state, s.log, s.store.clone_ref()));
         val (next, response) = decide_vote(current, ours, request.vote);
         // Persist BEFORE replying (and before updating visible state).
         if next neq current do
           (await store.persist(next)).or_throw();
         fi
         self.handle_state(critical-write |mut s| -> {
-          if next.current_term.value gt s.persistent.current_term.value do s.role = Role.Follower; fi
-          s.persistent = next;
+          if next.current_term.value gt s.vote_state.current_term.value do set s.role <- Role.Follower; fi
+          set s.vote_state <- next;
         });
         if response.granted do self.arm_timeout(next.current_term); fi
         mail.respond_with(response).or_throw();
       }
       is ElectionTimeout as timeout -> {
         val stale = self.handle_state(critical-read |s| ->
-          timeout.armed_in neq s.persistent.current_term or s.role eq Role.Leader);
+          timeout.armed_in neq s.vote_state.current_term or s.role eq Role.Leader);
         unless stale { await self.start_election(); }
       }
       is VoteResult as result -> {
         self.handle_state(critical-write |mut s| -> {
           // Count only answers for the CURRENT candidacy.
-          guard s.role eq Role.Candidate and result.term eq s.persistent.current_term { return; }
-          if result.response.term.value gt s.persistent.current_term.value do
-            s.role = Role.Follower;        // a newer term exists; persisted on the next vote
+          guard s.role eq Role.Candidate and result.term eq s.vote_state.current_term { return; }
+          if result.response.term.value gt s.vote_state.current_term.value do
+            set s.role <- Role.Follower;        // a newer term exists; persisted on the next vote
             return;
           fi
-          if result.response.granted do s.votes += 1; fi
-          if s.votes gte majority(s.peers.length + 1) do s.role = Role.Leader; fi
+          if result.response.granted do set s.votes += 1; fi
+          if s.votes gte majority(s.peers.length + 1) do set s.role <- Role.Leader; fi
         });
       }
     end
@@ -165,16 +165,16 @@ define pub serial actor MetadataController receives RequestVote | ElectionTimeou
 
   private susp fnc start_election() -> void using state.read, state.write {
     val (candidate_state, ours, peers, store, me) = self.handle_state(critical-read |s| -> (
-      Persistent(current_term: Term(s.persistent.current_term.value + 1), voted_for: Some(s.id)),
+      Persistent(current_term: Term(s.vote_state.current_term.value + 1), voted_for: Some(s.id)),
       s.log, s.peers.clone(), s.store.clone_ref(), s.id
     ));
     (await store.persist(candidate_state)).or_throw();          // the self-vote is durable first
     self.handle_state(critical-write |mut s| -> {
-      s.persistent = candidate_state;
-      s.role = Role.Candidate;
-      s.votes = 1;
+      set s.vote_state <- candidate_state;
+      set s.role <- Role.Candidate;
+      set s.votes <- 1;
       // A single-voter quorum wins on its own durable self-vote.
-      if s.votes gte majority(s.peers.length + 1) do s.role = Role.Leader; fi
+      if s.votes gte majority(s.peers.length + 1) do set s.role <- Role.Leader; fi
     });
     val request = VoteRequest(term: candidate_state.current_term, candidate: me, candidate_log: ours);
     val me_ref = actors.self_ref();

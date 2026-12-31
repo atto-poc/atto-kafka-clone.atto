@@ -42,7 +42,7 @@ define pub class PartitionLog as
   invariant self.high_watermark lte self.log_end_offset;
   invariant self.batches.windows(2).all(|pair| -> pair[0].last_offset() + 1 eq pair[1].header.base_offset);
 
-  constructor(int max_batch_bytes) { self.max_batch_bytes = max_batch_bytes; }
+  constructor(int max_batch_bytes) { set self.max_batch_bytes <- max_batch_bytes; }
   constructor() { self(1048576); }
 
   pub fnc log_end_offset() -> i64 :: self.log_end_offset end
@@ -71,8 +71,8 @@ define pub class PartitionLog as
     ensures |_| -> stamped.last_offset() + 1 eq self.log_end_offset;
   ::
     self.note_epoch(LeaderEpoch(stamped.header.partition_leader_epoch), stamped.header.base_offset);
-    self.batches = self.batches.push(stamped);
-    self.log_end_offset = stamped.last_offset() + 1;
+    set self.batches <- self.batches.push(stamped);
+    set self.log_end_offset <- stamped.last_offset() + 1;
   end
 
   pub fnc append(records.RecordBatch batch, LeaderEpoch epoch) -> Result<records.RecordBatch, LogError> {
@@ -87,8 +87,8 @@ define pub class PartitionLog as
     requires batch.header.base_offset eq self.log_end_offset;
   ::
     self.note_epoch(LeaderEpoch(batch.header.partition_leader_epoch), batch.header.base_offset);
-    self.batches = self.batches.push(batch);
-    self.log_end_offset = batch.last_offset() + 1;
+    set self.batches <- self.batches.push(batch);
+    set self.log_end_offset <- batch.last_offset() + 1;
     ^ Ok(void);
   end
 
@@ -98,7 +98,7 @@ define pub class PartitionLog as
     guard to gte self.high_watermark {
       return Err(LogError.NonMonotonicHighWatermark(self.high_watermark, to));
     }
-    self.high_watermark = to;
+    set self.high_watermark <- to;
     ^ Ok(void);
   end
 
@@ -140,7 +140,7 @@ define pub class PartitionLog as
       on Some(entry) -> epoch.value gt entry.epoch.value,
       on None -> true
     end;
-    if is_new do self.epochs = self.epochs.push(EpochEntry(:epoch, start_offset: offset)); fi
+    if is_new do set self.epochs <- self.epochs.push(EpochEntry(:epoch, start_offset: offset)); fi
   }
 
   // End offset of `epoch` = start of the next newer epoch, else the log end.
@@ -161,9 +161,9 @@ define pub class PartitionLog as
     }
     val keep = self.batches.partition_point(|b| -> b.last_offset() lt offset);
     val dropped = self.batches.length - keep;
-    self.batches = self.batches.take(keep);
-    self.epochs = self.epochs.filter(|entry| -> entry.start_offset lt offset);
-    self.log_end_offset = self.batches.last().map(|b| -> b.last_offset() + 1).unwrap_or(self.log_start_offset);
+    set self.batches <- self.batches.take(keep);
+    set self.epochs <- self.epochs.filter(|entry| -> entry.start_offset lt offset);
+    set self.log_end_offset <- self.batches.last().map(|b| -> b.last_offset() + 1).unwrap_or(self.log_start_offset);
     ^ Ok(dropped);
   end
 end

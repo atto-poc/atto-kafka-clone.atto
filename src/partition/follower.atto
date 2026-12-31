@@ -48,8 +48,8 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut s| -> {
-      s.replica_id = startup.replica_id;
-      s.store = take! startup.store;
+      set s.replica_id <- startup.replica_id;
+      set s.store <- take! startup.store;
     });
     send Tick() to actors.self_ref();
   }
@@ -58,16 +58,16 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
     do match<void> mail.value over
       is LeaderChange as change -> {
         await self.on_leader_change(change);
-        self.handle_state(critical-write |mut s| -> { s.backoff = 50ms; });
+        self.handle_state(critical-write |mut s| -> { set s.backoff <- 50ms; });
       }
       is StopFollowing as _ -> {
-        self.handle_state(critical-write |mut s| -> { s.stopped = true; });
+        self.handle_state(critical-write |mut s| -> { set s.stopped <- true; });
       }
       is Tick as _ -> {
         guard !self.handle_state(critical-read |s| -> s.stopped) { return; }
         val progressed = await self.fetch_once();
         val next = self.handle_state(critical-write |mut s| -> {
-          s.backoff = if progressed then 0ms else (s.backoff * 2).min(2s) fi;
+          set s.backoff <- if progressed then 0ms else (s.backoff * 2).min(2s) fi;
           ^ s.backoff
         });
         actors.self_ref().send_after(next, Tick());
@@ -85,7 +85,7 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
       epoch: change.epoch, :offset, max_bytes: 0
     ));
     val (store, truncate_at) = self.handle_state(critical-write |mut s| -> {
-      s.leader = Some(change.leader);
+      set s.leader <- Some(change.leader);
       val at = maybe
         Ok(chunk) ?= probe;
         chunk.epoch_end_offset.min(s.log.log_end_offset()).max(s.log.high_watermark())
@@ -93,7 +93,7 @@ define pub serial actor PartitionFollower receives LeaderChange | StopFollowing 
         Err() -> s.log.log_end_offset();
       end;
       s.log.truncate_to(at, change.epoch, s.epoch).or_throw();
-      s.epoch = change.epoch;
+      set s.epoch <- change.epoch;
       ^ (s.store.clone_ref(), at)
     });
     (await store.truncate(truncate_at)).or_throw();

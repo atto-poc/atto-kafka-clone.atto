@@ -87,7 +87,7 @@ pub fnc run(List<string> input) -> List<string> {
 // --- actor + process entry ----------------------------------------------------------------
 
 define pub class Line implements actors.UnaryRequest<(List<string>, bool)> as   // output, stopped
-  const string text;
+  val string text;
 end
 
 define pub serial actor StdioPartition receives Line as
@@ -96,7 +96,7 @@ define pub serial actor StdioPartition receives Line as
   receive(ActorMail<Line> mail) -> void using state.write {
     val lines = self.handle_state(critical-write |mut s| -> {
       val (next, out) = step(s.bridge, mail.value.text);
-      s.bridge = next;
+      set s.bridge <- next;
       ^ (out, next.stopped)
     });
     mail.respond_with(lines).or_throw();
