@@ -68,7 +68,7 @@ define pub module kafka.admin as
   // Replica placement as bundles over Array's formals
   // (language/parametric-bundles-inference-v1.md).
   type Placement = <type=int, size=3>;             // broker ids of three replicas
-  type LeaderOnly = Placement with {size=1};
+  type LeaderOnly = Placement with <size=1>;
 
   pub fnc default_placement() -> Array<Placement> :: [0, 1, 2] as Placement end
   pub fnc leader_placement(int broker) -> Array<LeaderOnly> :: [broker] with LeaderOnly end
