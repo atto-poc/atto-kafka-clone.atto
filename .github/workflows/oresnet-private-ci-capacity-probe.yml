@@ -1,0 +1,18 @@
+name: Oresnet private CI capacity probe
+on:
+  push:
+    branches:
+      - probe/oresnet-capacity-20261119
+  workflow_dispatch:
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify assigned runner and executed shell check
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RUNNER_NAME"
+          test "$((6 * 7))" -eq 42
+          echo "ORESNET_CARRIER_CAPACITY_EXECUTED=YES runner=$RUNNER_NAME"
