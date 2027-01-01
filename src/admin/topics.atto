@@ -16,7 +16,7 @@ import stdio from std.io;
 define pub marker #replicated;
 define pub brand #topic_name;
 
-define pub module admin as
+define pub module kafka.admin as
 
   // --- topics as declarations ------------------------------------------------------
   // A topic declaration is typed metadata: the payload type every producer
@@ -42,6 +42,36 @@ define pub module admin as
     PartitionCount partitions;
     RetentionMs retention_ms;
   end
+
+  // A compacted changelog keeps a day; `make {...}` builds the struct from the
+  // declared result type.
+  pub fnc compacted_config(string name) -> TopicConfig {
+    ^ make {name: name, partitions: PartitionCount(1), retention_ms: RetentionMs(86400000)};
+  }
+
+  // Encoded key size: the id's bytes and the 8-byte amount. The event is small,
+  // so it is passed by value.
+  pub fnc key_bytes(byval OrderPlaced order) -> int :: order.order_id.length + 8 end
+
+  // Kafka error codes a producer may retry, NOT_LEADER_OR_FOLLOWER (6) and
+  // REQUEST_TIMED_OUT (7), as first-class pattern values.
+  define pub const RETRIABLE: Pattern[] = [on 6, on 7];
+
+  pub fnc retriable(i16 code) -> bool ::
+    match<bool> code.to_int() over
+      RETRIABLE[0] -> true,
+      RETRIABLE[1] -> true,
+      _ -> false
+    end
+  end
+
+  // Replica placement as bundles over Array's formals
+  // (language/parametric-bundles-inference-v1.md).
+  type Placement = <type=int, size=3>;             // broker ids of three replicas
+  type LeaderOnly = Placement with {size=1};
+
+  pub fnc default_placement() -> Array<Placement> :: [0, 1, 2] as Placement end
+  pub fnc leader_placement(int broker) -> Array<LeaderOnly> :: [broker] with LeaderOnly end
 
   // Omittable formal: `retention_ms?` takes the checked default when absent.
   pub fnc topic_config(string name, PartitionCount partitions, RetentionMs retention_ms?) -> TopicConfig {
