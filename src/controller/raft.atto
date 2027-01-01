@@ -70,7 +70,7 @@ pub fnc decide_vote(Persistent state, LogPosition ours, VoteRequest request) -> 
   ^ (next, VoteResponse(term: next.current_term, granted: grant));
 end
 
-pub fnc majority(int voters) -> int :: voters / 2 + 1 end
+pub fnc majority(int voters) -> int :: Integer.div_trunc(voters, 2) + 1 end   // `/` would give a double
 
 // --- persistence --------------------------------------------------------------------------
 
