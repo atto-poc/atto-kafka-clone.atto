@@ -194,6 +194,19 @@ public final class KafkaJavaReferenceServerTest {
             ok(unchanged.i64() == -1 && unchanged.i64() == 2, "no unsupported request changed the log");
             unchanged.atEnd();
 
+            // Unsupported semantic modes must be rejected before log mutation.
+            rejected(server.localPort(), 0, 3, produce(original, "tx", 1));
+            rejected(server.localPort(), 0, 3, produce(original, null, -1));
+            byte[] committed = fetch(0);
+            committed[16] = 1;
+            rejected(server.localPort(), 1, 4, committed);
+            KafkaWire.Cursor unchanged = new KafkaWire.Cursor(body(call(consumer, 2, 1, 111, offsets(-1))));
+            ok(unchanged.arrayCount(1) == 1 && "events".equals(unchanged.legacyString(false, 249))
+                    && unchanged.arrayCount(1) == 1 && unchanged.i32() == 0 && unchanged.i16() == 0,
+                    "healthy offset query after rejected modes");
+            ok(unchanged.i64() == -1 && unchanged.i64() == 2, "no unsupported request changed the log");
+            unchanged.atEnd();
+
             // An invalid control packet must close only its own connection.
             try (Socket malformed = new Socket("127.0.0.1", server.localPort())) {
                 malformed.setSoTimeout(3000);
