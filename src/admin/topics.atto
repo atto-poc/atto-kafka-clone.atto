@@ -129,7 +129,7 @@ define pub module kafka.admin as
 
   define pub class StaticMetadata implements MetadataSource as
     private List<TopicConfig> known;
-    constructor(List<TopicConfig> known) { set self.known <- known; }
+    constructor(take! List<TopicConfig> known) { set self.known <- take! known; }
 
     @Override
     pub susp fnc topics() -> List<TopicConfig> {
